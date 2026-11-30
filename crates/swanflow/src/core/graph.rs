@@ -99,6 +99,12 @@ pub struct Workflow {
     /// workflow is executed as an API/MCP tool. Optional; empty = summary only.
     #[serde(default)]
     pub outputs: Vec<String>,
+    /// Set by `agent analyze` to record whether the Plan→Verify→Fix loop
+    /// converged. `None` (the default) = not agent-generated / unknown.
+    /// Never serialized when `None`, so hand-written and legacy files keep
+    /// byte-identical output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_verified: Option<bool>,
     /// The logical graph using petgraph's StableGraph.
     pub graph: StableGraph<NodeInstance, EdgeInstance>,
 }
@@ -166,6 +172,7 @@ impl Workflow {
             name: name.to_string(),
             context: HashMap::new(),
             outputs: Vec::new(),
+            agent_verified: None,
             graph: StableGraph::new(),
         }
     }

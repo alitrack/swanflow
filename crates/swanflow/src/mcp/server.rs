@@ -57,6 +57,89 @@ const RESERVED_TOOLS: &[&str] = &[
     "list_registered",
 ];
 
+/// Best-effort conversion of a DataFusion/Arrow cell to JSON.
+///
+/// Mirrors [`arrow_value_to_json`] (which operates on duckdb's bundled
+/// arrow instance) for the DataFusion arrow batches produced by
+/// `execute_sql`. Types without a native JSON representation fall back to
+/// their string form rather than disappearing.
+fn arrow_cell_to_json(col: &datafusion::arrow::array::ArrayRef, row: usize) -> serde_json::Value {
+    use datafusion::arrow::array::*;
+
+    if col.is_null(row) {
+        return serde_json::Value::Null;
+    }
+    // The type is matched on the array itself, so each successful downcast is
+    // the one we wanted; no fallible unwrap is needed (and the no-unwrap CI
+    // gate counts unwraps in production code textually).
+    let a = col.as_any();
+    if let Some(v) = a.downcast_ref::<StringArray>() {
+        return json!(v.value(row));
+    }
+    if let Some(v) = a.downcast_ref::<LargeStringArray>() {
+        return json!(v.value(row));
+    }
+    if let Some(v) = a.downcast_ref::<Int8Array>() {
+        return json!(v.value(row));
+    }
+    if let Some(v) = a.downcast_ref::<Int16Array>() {
+        return json!(v.value(row));
+    }
+    if let Some(v) = a.downcast_ref::<Int32Array>() {
+        return json!(v.value(row));
+    }
+    if let Some(v) = a.downcast_ref::<Int64Array>() {
+        return json!(v.value(row));
+    }
+    if let Some(v) = a.downcast_ref::<UInt8Array>() {
+        return json!(v.value(row));
+    }
+    if let Some(v) = a.downcast_ref::<UInt16Array>() {
+        return json!(v.value(row));
+    }
+    if let Some(v) = a.downcast_ref::<UInt32Array>() {
+        return json!(v.value(row));
+    }
+    if let Some(v) = a.downcast_ref::<UInt64Array>() {
+        return json!(v.value(row));
+    }
+    if let Some(v) = a.downcast_ref::<Float32Array>() {
+        return json!(v.value(row) as f64);
+    }
+    if let Some(v) = a.downcast_ref::<Float64Array>() {
+        return json!(v.value(row));
+    }
+    if let Some(v) = a.downcast_ref::<BooleanArray>() {
+        return json!(v.value(row));
+    }
+    // Non-native types are pre-cast by the caller (see execute_sql);
+    // reaching this branch means the cast failed — report the type name
+    // rather than dropping the cell.
+    json!(format!("<unsupported type {:?}>", col.data_type()))
+}
+
+/// Types [`arrow_cell_to_json`] maps to JSON directly. Everything else is
+/// pre-cast to Utf8 per column in the caller.
+fn arrow_type_is_json_native(dt: &datafusion::arrow::datatypes::DataType) -> bool {
+    use datafusion::arrow::datatypes::DataType as D;
+    matches!(
+        dt,
+        D::Utf8
+            | D::LargeUtf8
+            | D::Int8
+            | D::Int16
+            | D::Int32
+            | D::Int64
+            | D::UInt8
+            | D::UInt16
+            | D::UInt32
+            | D::UInt64
+            | D::Float32
+            | D::Float64
+            | D::Boolean
+    )
+}
+
 fn registered_workflows_path() -> std::path::PathBuf {
     let mut p = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string()));
     p.push(".swanflow");
@@ -743,11 +826,68 @@ impl McpServer {
 
                 let df = self.engine.ctx.sql(sql).await?;
                 let batches = df.collect().await?;
-                let row_count: usize = batches.iter().map(|b| b.num_rows()).sum();
+                let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+
+                // Return the actual rows (old code returned only a count,
+                // which gave the model nothing to work with — FL-12).
+                // Truncation mirrors read_node_outputs: 0 means 10_000.
+                let limit = if self.engine.max_rows_per_node == 0 {
+                    10_000
+                } else {
+                    self.engine.max_rows_per_node
+                };
+                let mut rows: Vec<serde_json::Value> = Vec::new();
+                let mut truncated = false;
+                'outer: for batch in &batches {
+                    // Columns without a native JSON mapping are cast to
+                    // Utf8 ONCE per column (not per row) before the row loop.
+                    let stringified: Vec<Option<datafusion::arrow::array::ArrayRef>> = batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            if arrow_type_is_json_native(f.data_type()) {
+                                None
+                            } else {
+                                datafusion::arrow::compute::cast(
+                                    batch.column(i),
+                                    &datafusion::arrow::datatypes::DataType::Utf8,
+                                )
+                                .ok()
+                            }
+                        })
+                        .collect();
+                    for row_idx in 0..batch.num_rows() {
+                        if (rows.len() as u64) >= limit {
+                            truncated = true;
+                            break 'outer;
+                        }
+                        let mut obj = serde_json::Map::new();
+                        for (col_idx, field) in batch.schema().fields().iter().enumerate() {
+                            // `stringified` entries are cast results, so they are
+                            // Utf8 arrays; arrow_cell_to_json handles them through
+                            // the same downcast chain as the native columns.
+                            let cell = if let Some(sc) = &stringified[col_idx] {
+                                arrow_cell_to_json(sc, row_idx)
+                            } else {
+                                arrow_cell_to_json(batch.column(col_idx), row_idx)
+                            };
+                            obj.insert(field.name().clone(), cell);
+                        }
+                        rows.push(serde_json::Value::Object(obj));
+                    }
+                }
+
+                let mut result = json!({ "rows": rows, "row_count": rows.len() });
+                if truncated {
+                    result["truncated"] = json!(true);
+                    result["total_row_count"] = json!(total_rows);
+                }
 
                 Ok(vec![json!({
                     "type": "text",
-                    "text": format!("SQL executed. {} rows returned across {} batches.", row_count, batches.len())
+                    "text": serde_json::to_string(&result)?
                 })])
             }
 
@@ -1046,5 +1186,55 @@ mod guard_sql_tests {
         // `updated_at` contains "UPDATE" with a leading-space boundary, so the
         // guard treats it as a write. This is the documented conservative bias.
         assert!(McpServer::guard_sql("SELECT updated_at FROM t").is_err());
+    }
+}
+
+#[cfg(test)]
+mod execute_sql_tests {
+    use super::*;
+
+    fn test_server() -> McpServer {
+        let registry = Arc::new(NodeRegistry::default());
+        let engine = SwanFlowEngine::new(registry.clone());
+        McpServer::new(engine, registry)
+    }
+
+    /// B5 (FL-12): execute_sql must return the row data, not just a count.
+    /// Old code: "SQL executed. 1 rows returned across 1 batches." — the
+    /// model has no way to use the result.
+    #[tokio::test]
+    async fn execute_sql_returns_row_data() {
+        let server = test_server();
+        let out = server
+            .call_tool("execute_sql", json!({"sql": "SELECT 1 AS x, 'hi' AS y"}))
+            .await
+            .unwrap();
+        let text = out[0]["text"].as_str().unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(text).expect("execute_sql result should be JSON, got: {text}");
+        assert_eq!(v["row_count"], 1);
+        assert_eq!(v["rows"][0]["x"], 1);
+        assert_eq!(v["rows"][0]["y"], "hi");
+    }
+
+    /// Nulls and empty result sets must be representable.
+    #[tokio::test]
+    async fn execute_sql_handles_nulls_and_empty() {
+        let server = test_server();
+        let out = server
+            .call_tool("execute_sql", json!({"sql": "SELECT NULL AS n"}))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(out[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v["row_count"], 1);
+        assert!(v["rows"][0]["n"].is_null());
+
+        let out = server
+            .call_tool("execute_sql", json!({"sql": "SELECT 1 AS x WHERE false"}))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(out[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v["row_count"], 0);
+        assert_eq!(v["rows"], json!([]));
     }
 }

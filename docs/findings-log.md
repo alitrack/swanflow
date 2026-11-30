@@ -88,17 +88,85 @@
 - 备注：指纹算法迁移会让同一份数据在迁移后得到不同 id。这是有意的（id 由指纹派生），
   代价是迁移前的 artifact 与新 artifact 无法互相比对；`fingerprint_kind` 字段正是为此存在
 
+
+### FL-8: aggregate 结构化 `aggregations` 配置被静默丢弃，缺聚合列且 exit 0
+- agent generate（按部门平均工资场景）输出 `{group_by, aggregations}` 结构化配置；
+  `validate()` 白名单不含 `aggregations`/`impl_version`/`config_version`，`propose_plan`
+  只认 `aggs` SQL 片段形态
+- caught by: live/e2e —— 真实模型（qwen3.8-27b @10.10.10.115:8019）产出结构化配置，
+  产物缺聚合列、无任何报错（12057/4548 tok，2m27s，结果错误）
+- should have been: unit —— 「未知 key 必须报错」「结构化形态必须能落 SQL」都是节点
+  `validate()`/`propose_plan()` 契约面，本该有契约测试钉住
+- guard now: `validate()` 白名单（group_by/aggs/aggregations/impl_version/config_version）
+  + 两形态互斥 + `AGG_FUNCTION_WHITELIST` + `parse_structured_aggregations`，
+  `propose_plan` 用 `quote_ident` 生成 SQL；`nodes::transform::aggregate_tests` 6 条契约测试
+  （结构化产聚合列、count(*) 全局聚合、拒未知 key、拒两形态并存、拒白名单外函数、
+  `aggs` 片段形态回归）
+
+### FL-9: 结构性错误（悬空边/YAML 解析失败）绕过自修复循环直接中止
+- `run_analysis` 只把执行期错误喂回模型重试；`parse_response`/`apply_tool_calls`
+  的 Err（悬空边、畸形 YAML）直接上抛，agent 在第 2 次 LLM 调用后中止、0 次重试
+- caught by: 评审代码路径 + 红测复现（`b2_structural_error_is_retried_not_propagated`：
+  旧代码 2 calls / 0 retries / 中止）
+- should have been: unit —— 「模型可自纠的错误必须走重试循环」是 self-healing loop 的
+  定义，单测契约本该钉住「结构性错误 N 次 → 重试 N 次」
+- 同源次生发现（同一次红运行证明）：YAML 大括号劫持 —— `extract_json_from_response`
+  把完整 YAML 里的 `config: {}` 当成「JSON 对象」抽出，agent 返回 Ok 但产出静默空工作流
+- guard now: `run_analysis` 捕获 parse/apply 错误进 `last_errors` 参与重试
+  （`max_attempts -= 1` 移至 `provider.complete` 之后）；新增 `strip_markdown_fence`；
+  `generate_workflow_yaml` 按文档决定形态（完整 YAML 优先，brace 抽取仅最后兜底）；
+  测试 `b2_structural_error_is_retried_not_propagated` / `b2_yaml_config_braces_do_not_steal_document`
+
+### FL-10: 重试耗尽后仍以 exit 0 + 「Saved to…」报告假成功
+- 3× 校验失败 → `run_analysis` 仍返回 `Ok(workflow)`，main 打印 Saved to… 且 exit 0，
+  与真实成功无法区分
+- caught by: 评审代码路径 + 红测复现（3×fail mock：旧代码返回 Ok，EXIT=0）
+- should have been: unit —— 「重试耗尽 ≠ 成功」是 agent 的结束条件契约，
+  一条 `b3_retry_exhaustion_reports_unverified` 就该钉住
+- guard now: `AnalysisOutcome { workflow, verified, attempts_used, last_errors }` +
+  `run_analysis_with_status()`（`run_analysis` 库 API 签名不变）；
+  `Workflow.agent_verified: Option<bool>`（`skip_serializing_if`，非 agent 路径字节不变）；
+  main 对 unverified 打印 `⚠️ UNVERIFIED` + `last_errors`、存 `agent_verified: false`、
+  `exit(2)`；`agent approve` 对 `Some(false)` 告警（HOTL 语义不变：只警示不阻塞）；
+  测试 `b3_retry_exhaustion_reports_unverified` / `b3_clean_run_reports_verified`
+
+### FL-11: 本地 endpoint 带 path 时探测丢端口、重建 URL 丢 path
+- `--endpoint http://127.0.0.1:15999/v1` → 探测从整段 URL 提端口匹配不上 15999 →
+  回退扫端口列表「using live local proxy …15721」→ 503
+- caught by: 评审代码路径 + 红测复现（127.0.0.1:15721 漂移代理模拟；绿运行中又抓到
+  重建 URL 丢 `/v1` path——只修端口不够）
+- should have been: unit —— 「带 path 的 URL 与不带 path 一致处理」是 endpoint 解析的
+  输入契约，带 path 的 fixture 测试本该钉住
+- guard now: 端口从 authority（scheme 剥除后）`rsplit_once(':')` 提取 + 重建 URL 保留
+  原始 path；`probe_keeps_a_live_requested_local_port_with_path`
+  （无 path 回归 `probe_keeps_a_live_requested_local_port` 保留）
+
+### FL-12: MCP `execute_sql` 收集了行数据却丢弃，模型只拿到行数
+- server.rs 旧 748-751：RecordBatch 全量收集后仅返回「N rows」，模型看不到任何数据，
+  只能盲猜或重复调用
+- caught by: 评审代码路径 + 红测复现（2 条新测试在旧实现上均为红：结果不可解析为 JSON /
+  无 rows）
+- should have been: unit —— 「工具输出必须含模型下一步所需数据」是 MCP 工具契约，
+  首版就该用 tool-result 形状测试钉住
+- guard now: 返回 `{"rows":[{col:val}], "row_count", "truncated"?,"total_row_count"?}`；
+  limit = `engine.max_rows_per_node`（0→10000，与 `read_node_outputs` 一致）；
+  非 JSON 原生类型按列一次性 `arrow::compute::cast` 到 Utf8；
+  测试 `execute_sql_returns_row_data` / `execute_sql_handles_nulls_and_empty`
+
 ---
 ## Tally（每 10 条更新）
 
 | should have been | 条数 |
 |---|---|
-| unit（节点契约/错误处理） | 4（FL-1/3/5/6） |
+| unit（节点契约/错误处理/agent 结束条件/工具输出契约） | 9（FL-1/3/5/6/8/9/10/11/12） |
 | gate（派生矩阵挂 CI） | 1（FL-2） |
 | unit + layering 门 | 1（FL-4） |
 | unit（行指纹的属性测试） | 1（FL-7） |
 
-**结论（6 条样本）**：系统性失守层是 **unit 的节点契约面**——E2E 在抓本该
-单测拦的问题。下一个加固方向：给每个注册节点的 `validate()`/`propose_plan()`
-补契约测试，并把「注册节点 × planner lowering」做成 CI 派生矩阵（FL-2 的
-guard 升级为规则）。
+**结论（12 条样本）**：系统性失守层仍是 **unit 的契约面**。第二批 5 条
+（FL-8..12）里 5 条全部是「错误/成功/输入契约」类单测缺失：配置契约
+（FL-8）、重试契约（FL-9）、结束条件契约（FL-10）、输入解析契约（FL-11）、
+工具输出契约（FL-12）。其中 4 条由评审代码路径发现、红测复现后才转绿——
+说明契约测试缺口的覆盖面比第一批更大：不仅注册节点，agent 循环与 MCP
+工具同样需要契约测试矩阵。FL-2 的 guard（注册节点 × planner lowering 挂 CI）
+仍待落地。

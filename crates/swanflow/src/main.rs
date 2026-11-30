@@ -718,6 +718,13 @@ async fn main() -> anyhow::Result<()> {
                 use swanflow::hotl::ApprovalGate;
 
                 let workflow = load_workflow(file)?;
+                if workflow.agent_verified == Some(false) {
+                    eprintln!(
+                        "⚠️  This workflow was saved by the agent in an UNVERIFIED state \
+                               (its Plan→Verify loop did not converge). Review the node configs \
+                               before approving."
+                    );
+                }
                 let registry = Arc::new(NodeRegistry::default());
                 let engine = SwanFlowEngine::new(registry);
 
@@ -864,11 +871,24 @@ async fn main() -> anyhow::Result<()> {
                 let engine = Arc::new(SwanFlowEngine::new(registry.clone()));
                 let agent = AnalystAgent::new(Arc::new(provider), registry, engine);
 
-                let workflow = agent.run_analysis(&prompt).await?;
+                let outcome = agent.run_analysis_with_status(&prompt).await?;
+                let mut workflow = outcome.workflow;
+                workflow.agent_verified = Some(outcome.verified);
 
                 // Show the result.
                 println!("\n📋 Generated workflow:\n");
                 print!("{}", swanflow::hotl::render_summary(&workflow));
+
+                if !outcome.verified {
+                    eprintln!(
+                        "\n⚠️  UNVERIFIED: the agent used all {} attempt(s) and the \
+                         workflow still has errors:",
+                        outcome.attempts_used
+                    );
+                    for err in &outcome.last_errors {
+                        eprintln!("   - {err}");
+                    }
+                }
 
                 // Persist to YAML so it can be reviewed/approved via `agent approve`.
                 let path = out.unwrap_or_else(|| PathBuf::from("agent_workflow.yaml"));
@@ -876,6 +896,13 @@ async fn main() -> anyhow::Result<()> {
                 std::fs::write(&path, &yaml)?;
                 println!("\n💾 Saved to: {}", path.display());
                 println!("   Next: swanflow agent approve {}", path.display());
+
+                if !outcome.verified {
+                    // Exit 2 = "generated but not verified" — distinct from
+                    // 0 (verified) and 1 (crash), so scripts/agents can tell
+                    // a false success apart from a real one (FL-10).
+                    std::process::exit(2);
+                }
             }
         },
         Commands::Deploy {
@@ -2718,8 +2745,22 @@ fn probe_local_llm_endpoint(default: &str) -> String {
 
     // Candidate ports: the requested one FIRST, then the known cc-switch drift
     // set (it moves between these as providers are toggled).
+    // The port comes from the authority (host:port) only — an rsplit on the
+    // full URL would read `"8080/v1"` from `http://h:8080/v1`, fail to parse,
+    // and silently drop the requested port from the candidate list (FL-11).
+    let authority = default
+        .strip_prefix("http://")
+        .or_else(|| default.strip_prefix("https://"))
+        .unwrap_or(default);
+    // Path (e.g. "/v1") must survive the probe: rebuilding the URL without
+    // it would point the client at the wrong API root (FL-11).
+    let path = authority
+        .find('/')
+        .map(|i| authority[i..].to_string())
+        .unwrap_or_default();
+    let hostport = authority.split('/').next().unwrap_or_default();
     let mut candidates: Vec<u16> = Vec::new();
-    if let Some(port_str) = default.rsplit_once(':').map(|(_, p)| p) {
+    if let Some(port_str) = hostport.rsplit_once(':').map(|(_, p)| p) {
         if let Ok(p) = port_str.parse::<u16>() {
             candidates.push(p);
         }
@@ -2732,7 +2773,7 @@ fn probe_local_llm_endpoint(default: &str) -> String {
 
     for port in candidates {
         if std::net::TcpStream::connect((host, port)).is_ok() {
-            let chosen = format!("{}://{}:{}", scheme, host, port);
+            let chosen = format!("{}://{}:{}{}", scheme, host, port, path);
             if chosen != default {
                 eprintln!(
                     "[agent] note: {} down; using live local proxy {}",
@@ -2773,6 +2814,29 @@ mod main_tests {
         assert_eq!(probe_local_llm_endpoint(remote), remote);
         let remote2 = "http://10.0.0.5:8080/v1";
         assert_eq!(probe_local_llm_endpoint(remote2), remote2);
+    }
+
+    #[test]
+    fn probe_keeps_a_live_requested_local_port_with_path() {
+        // Regression (FL-11): URLs with a `/v1` path used to fail port
+        // extraction and silently fall through to the drift set.
+        //
+        // Simulate the cc-switch drift proxy on a known port so the old
+        // fallback has something to grab. If a real proxy already holds
+        // 15721, the old behavior is identical (it would still win), so
+        // binding failure is fine.
+        let drift = std::net::TcpListener::bind("127.0.0.1:15721").ok();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let req = format!("http://127.0.0.1:{port}/v1");
+        let out = probe_local_llm_endpoint(&req);
+        assert_eq!(
+            out, req,
+            "requested local port up must win even with a path suffix"
+        );
+        drop(listener);
+        drop(drift);
     }
 
     #[test]

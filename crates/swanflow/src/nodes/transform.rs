@@ -159,18 +159,51 @@ impl NodeBehavior for AggregateNode {
                 "type": "object",
                 "properties": {
                     "group_by": { "type": "array", "items": { "type": "string" } },
-                    "aggs": { "type": "array", "items": { "type": "string" } }
+                    "aggs": { "type": "array", "items": { "type": "string" } },
+                    "aggregations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "column": { "type": "string" },
+                                "function": { "type": "string", "enum": AGG_FUNCTION_WHITELIST.to_vec() },
+                                "alias": { "type": "string" }
+                            },
+                            "required": ["column", "function"]
+                        }
+                    }
                 }
             }),
         }
     }
 
     fn validate(&self, config: &JsonValue) -> Result<()> {
+        // Reject unknown top-level keys: silently dropping a key the model
+        // meant to use produced wrong data with exit 0 (FL-8).
+        if let Some(obj) = config.as_object() {
+            for key in obj.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "group_by" | "aggs" | "aggregations" | "impl_version" | "config_version"
+                ) {
+                    anyhow::bail!(
+                        "unknown config key '{}' (valid keys: group_by, aggs, aggregations)",
+                        key
+                    );
+                }
+            }
+        }
         let group_by = cfg::optional_string_array(config, "group_by")?;
         let aggs = cfg::optional_string_array(config, "aggs")?;
-        if group_by.is_empty() && aggs.is_empty() {
+        let structured = parse_structured_aggregations(config)?;
+        if !aggs.is_empty() && !structured.is_empty() {
             anyhow::bail!(
-                "AggregateNode requires at least one of 'group_by' or 'aggs' to be non-empty"
+                "use either 'aggs' (SQL fragments) or 'aggregations' (structured), not both"
+            );
+        }
+        if group_by.is_empty() && aggs.is_empty() && structured.is_empty() {
+            anyhow::bail!(
+                "AggregateNode requires at least one of 'group_by', 'aggs' or 'aggregations' to be non-empty"
             );
         }
         Ok(())
@@ -190,6 +223,23 @@ impl NodeBehavior for AggregateNode {
         }
         let group_by = cfg::optional_string_array(config, "group_by")?;
         let aggs = cfg::optional_string_array(config, "aggs")?;
+        let structured = parse_structured_aggregations(config)?;
+
+        // Structured form → SQL fragments (whitelisted function, quoted
+        // identifier); SQL-fragment form passes through unchanged (trusted,
+        // same as before — the field is free-form SQL by design).
+        let mut agg_exprs: Vec<String> = aggs;
+        for a in &structured {
+            let expr = match (a.function.as_str(), a.column.as_str()) {
+                ("count", "*") => "count(*)".to_string(),
+                ("count", _) => format!("count({})", quote_ident(&a.column)),
+                _ => format!("{}({})", a.function, quote_ident(&a.column)),
+            };
+            match &a.alias {
+                Some(alias) => agg_exprs.push(format!("{} AS {}", expr, quote_ident(alias))),
+                None => agg_exprs.push(expr),
+            }
+        }
 
         let ctx = SessionContext::new();
         let df = DataFrame::new(ctx.state(), inputs[0].clone());
@@ -197,20 +247,95 @@ impl NodeBehavior for AggregateNode {
 
         let mut sql = "SELECT ".to_string();
         if !group_by.is_empty() {
-            sql += &group_by.join(", ");
-            if !aggs.is_empty() {
+            sql += &group_by
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !agg_exprs.is_empty() {
                 sql += ", ";
             }
         }
-        sql += &aggs.join(", ");
+        sql += &agg_exprs.join(", ");
         sql += " FROM agg_input";
         if !group_by.is_empty() {
             sql += " GROUP BY ";
-            sql += &group_by.join(", ");
+            sql += &group_by
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
         }
 
         let agg_df = ctx.sql(&sql).await?;
         Ok(vec![agg_df.into_optimized_plan()?])
+    }
+}
+
+/// Whitelisted aggregate functions for the structured `aggregations` config.
+/// Function names are LLM-controlled input; the whitelist is the injection
+/// boundary (FL-8).
+pub const AGG_FUNCTION_WHITELIST: &[&str] = &[
+    "count", "sum", "avg", "min", "max", "median", "stddev", "first", "last", "arg_min", "arg_max",
+];
+
+struct StructuredAgg {
+    column: String,
+    function: String,
+    alias: Option<String>,
+}
+
+/// Parse the structured `aggregations` config shape
+/// `[{column, function, alias?}]`. `alias` defaults to the bare expression
+/// name (e.g. `sum(salary)`, `count(*)`).
+fn parse_structured_aggregations(config: &JsonValue) -> Result<Vec<StructuredAgg>> {
+    match config.get("aggregations").filter(|v| !v.is_null()) {
+        None => Ok(Vec::new()),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| anyhow!("'aggregations' must be an array"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let column = item["column"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("each aggregation needs a 'column' (string)"))?
+                    .to_string();
+                let function = item["function"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("each aggregation needs a 'function' (string)"))?
+                    .to_ascii_lowercase();
+                if !AGG_FUNCTION_WHITELIST.contains(&function.as_str()) {
+                    anyhow::bail!(
+                        "unsupported aggregation function '{}' (supported: {})",
+                        function,
+                        AGG_FUNCTION_WHITELIST.join(", ")
+                    );
+                }
+                let alias = match item.get("alias") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(a)) => {
+                        if a.is_empty()
+                            || !a
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                            || !a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
+                            anyhow::bail!("invalid aggregation alias '{}'", a);
+                        }
+                        Some(a.clone())
+                    }
+                    Some(_) => anyhow::bail!("'alias' must be a string"),
+                };
+                out.push(StructuredAgg {
+                    column,
+                    function,
+                    alias,
+                });
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -1448,5 +1573,194 @@ mod pivot_tests {
         let node = PivotNode;
         let config = json!({"value": "sales"});
         assert!(node.validate(&config).is_err());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// B1 (FL-8): structured `aggregations` support + unknown-key rejection
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod aggregate_tests {
+    use super::*;
+    use datafusion::arrow::array::{Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use serde_json::json;
+
+    fn users_batch() -> Result<RecordBatch> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("dept", DataType::Utf8, false),
+            Field::new("salary", DataType::Int64, false),
+        ]));
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["IT", "IT", "HR", "HR", "HR"])),
+                Arc::new(Int64Array::from(vec![100, 200, 30, 40, 50])),
+            ],
+        )?)
+    }
+
+    async fn plan_from_batch(batch: &RecordBatch) -> Result<LogicalPlan> {
+        let ctx = SessionContext::new();
+        let provider =
+            datafusion::datasource::MemTable::try_new(batch.schema(), vec![vec![batch.clone()]])?;
+        ctx.register_table("t", Arc::new(provider))?;
+        Ok(ctx.table("t").await?.into_optimized_plan()?)
+    }
+
+    async fn collect_plan(plan: &LogicalPlan) -> Result<Vec<RecordBatch>> {
+        let ctx = Arc::new(SessionContext::new());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let planner = crate::core::engine::SwanFlowPlanner {
+            event_tx: tx,
+            ctx: ctx.clone(),
+            cache_dir: "target/swanflow_cache".to_string(),
+        };
+        let physical_planner = Arc::new(
+            datafusion::physical_planner::DefaultPhysicalPlanner::with_extension_planners(vec![
+                Arc::new(planner),
+            ]),
+        );
+        let state = datafusion::execution::SessionStateBuilder::new_from_existing(ctx.state())
+            .with_query_planner(Arc::new(crate::core::engine::SwanFlowQueryPlanner {
+                physical_planner,
+            }))
+            .build();
+        let physical_plan = state.create_physical_plan(plan).await?;
+        Ok(datafusion::physical_plan::collect(physical_plan, state.task_ctx()).await?)
+    }
+
+    /// The LLM's natural shape: structured aggregations. The aggregated
+    /// column MUST appear in the output (old code dropped it silently).
+    #[tokio::test]
+    async fn test_aggregate_structured_yields_agg_column() -> Result<()> {
+        let node = AggregateNode;
+        let plan = plan_from_batch(&users_batch()?).await?;
+        let config = json!({
+            "group_by": ["dept"],
+            "aggregations": [{ "column": "salary", "function": "sum", "alias": "total" }]
+        });
+        node.validate(&config)?;
+        let plans = node.propose_plan(vec![plan], &config).await?;
+        let batches = collect_plan(&plans[0]).await?;
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        for b in &batches {
+            let dept = b
+                .column_by_name("dept")
+                .ok_or_else(|| anyhow!("missing group column 'dept'"))?
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let total = b
+                .column_by_name("total")
+                .ok_or_else(|| anyhow!("missing aggregated column 'total'"))?
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for i in 0..b.num_rows() {
+                rows.push((dept.value(i).to_string(), total.value(i)));
+            }
+        }
+        rows.sort();
+        assert_eq!(rows, vec![("HR".into(), 120), ("IT".into(), 300)]);
+        Ok(())
+    }
+
+    /// count(*) with no group_by (global aggregate), no alias.
+    #[tokio::test]
+    async fn test_aggregate_structured_count_star_global() -> Result<()> {
+        let node = AggregateNode;
+        let plan = plan_from_batch(&users_batch()?).await?;
+        let config = json!({ "aggregations": [{ "column": "*", "function": "count" }] });
+        node.validate(&config)?;
+        let plans = node.propose_plan(vec![plan], &config).await?;
+        let batches = collect_plan(&plans[0]).await?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        let b = &batches[0];
+        assert_eq!(b.num_columns(), 1);
+        let col = b.column(0);
+        let n: i64 = if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
+            a.value(0)
+        } else if let Some(a) = col
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::UInt64Array>()
+        {
+            a.value(0) as i64
+        } else {
+            anyhow::bail!("unexpected count column type: {:?}", col.data_type())
+        };
+        assert_eq!(n, 5);
+        Ok(())
+    }
+
+    /// Unknown top-level keys must be rejected (old code ignored them,
+    /// producing wrong data with exit 0).
+    #[test]
+    fn test_aggregate_rejects_unknown_key() {
+        let node = AggregateNode;
+        let config = json!({
+            "group_by": ["dept"],
+            "aggs": ["sum(salary) AS total"],
+            "where": "salary > 0"
+        });
+        let err = node.validate(&config).unwrap_err();
+        assert!(
+            err.to_string().contains("where"),
+            "error should name the unknown key, got: {err}"
+        );
+    }
+
+    /// Both forms at once is ambiguous → reject.
+    #[test]
+    fn test_aggregate_rejects_both_forms() {
+        let node = AggregateNode;
+        let config = json!({
+            "group_by": ["dept"],
+            "aggs": ["sum(salary) AS total"],
+            "aggregations": [{ "column": "salary", "function": "max" }]
+        });
+        assert!(node.validate(&config).is_err());
+    }
+
+    /// Function names are LLM-controlled → whitelist.
+    #[test]
+    fn test_aggregate_rejects_unlisted_function() {
+        let node = AggregateNode;
+        let config = json!({
+            "aggregations": [{ "column": "salary", "function": "drop_table" }]
+        });
+        assert!(node.validate(&config).is_err());
+    }
+
+    /// Regression: the SQL-fragment form (`aggs`) keeps working unchanged.
+    #[tokio::test]
+    async fn test_aggregate_sql_fragment_form_regression() -> Result<()> {
+        let node = AggregateNode;
+        let plan = plan_from_batch(&users_batch()?).await?;
+        let config = json!({ "group_by": ["dept"], "aggs": ["sum(salary) AS total"] });
+        node.validate(&config)?;
+        let plans = node.propose_plan(vec![plan], &config).await?;
+        let batches = collect_plan(&plans[0]).await?;
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        for b in &batches {
+            let dept = b
+                .column_by_name("dept")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let total = b
+                .column_by_name("total")
+                .ok_or_else(|| anyhow!("missing aggregated column 'total'"))?
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for i in 0..b.num_rows() {
+                rows.push((dept.value(i).to_string(), total.value(i)));
+            }
+        }
+        rows.sort();
+        assert_eq!(rows, vec![("HR".into(), 120), ("IT".into(), 300)]);
+        Ok(())
     }
 }

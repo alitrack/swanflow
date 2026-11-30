@@ -48,6 +48,27 @@ struct CreateLuaLibArguments {
     pub category: Option<String>,
 }
 
+/// Strip a single markdown fence (``` / ```yaml / ```yml) from an LLM
+/// completion and drop a stray leading `yaml`/`yml` line that models
+/// sometimes emit before the actual document.
+fn strip_markdown_fence(raw: &str) -> &str {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix("```yaml")
+        .or_else(|| s.strip_prefix("```yml"))
+        .unwrap_or(s);
+    let s = s.strip_prefix("```").unwrap_or(s);
+    let s = s.strip_suffix("```").unwrap_or(s);
+    let s = s.trim();
+    let first_nl = s.find('\n').unwrap_or(s.len());
+    let first_line = s[..first_nl].trim().to_lowercase();
+    if first_line == "yaml" || first_line == "yml" {
+        s[first_nl..].trim_start_matches(['\n', '\r'])
+    } else {
+        s
+    }
+}
+
 // ---------------------------------------------------------------------------
 // New: AgentTool enum for internal dispatch
 // ---------------------------------------------------------------------------
@@ -88,6 +109,21 @@ pub enum AgentTool {
 // AnalystAgent
 // ---------------------------------------------------------------------------
 
+/// Result of a Plan→Verify→Fix run, with explicit verification status.
+///
+/// `verified` is true ONLY when the final `infer_metadata` passed with zero
+/// diagnostics. A workflow returned after retry exhaustion has
+/// `verified = false` and must not be presented as a success (FL-10).
+#[derive(Debug, Clone)]
+pub struct AnalysisOutcome {
+    pub workflow: Workflow,
+    pub verified: bool,
+    /// LLM turns consumed (1..=3).
+    pub attempts_used: u32,
+    /// Errors from the last verification/apply pass (empty when verified).
+    pub last_errors: Vec<String>,
+}
+
 pub struct AnalystAgent {
     provider: Arc<dyn LlmProvider>,
     registry: Arc<NodeRegistry>,
@@ -112,11 +148,24 @@ impl AnalystAgent {
 
     /// Run analysis with Plan→Verify→Fix→Execute closed loop.
     /// Up to 3 retry attempts when verification fails.
+    ///
+    /// Backward-compatible entry point: returns the workflow and drops the
+    /// verification status. Use [`Self::run_analysis_with_status`] to detect
+    /// unverified workflows (retry exhaustion must not look like success,
+    /// FL-10).
     pub async fn run_analysis(&self, prompt: &str) -> Result<Workflow> {
+        Ok(self.run_analysis_with_status(prompt).await?.workflow)
+    }
+
+    /// Run analysis with Plan→Verify→Fix→Execute closed loop, reporting
+    /// explicit verification status. Up to 3 retry attempts when
+    /// verification or structural application fails.
+    pub async fn run_analysis_with_status(&self, prompt: &str) -> Result<AnalysisOutcome> {
         let system_prompt = self.build_agent_system_prompt();
         let mut workflow = Workflow::new("agent-analysis");
         let mut last_errors: Vec<String> = Vec::new();
         let mut max_attempts = 3u32;
+        let mut verified = false;
 
         loop {
             // Build context-aware prompt
@@ -134,15 +183,42 @@ impl AnalystAgent {
                 system_prompt, prompt, error_context
             );
 
-            // 1. PLAN: Call LLM
+            // 1. PLAN: Call LLM. Provider-level failures (network/5xx) stay
+            // hard errors: retry/backoff belongs to the provider layer, not
+            // the loop.
             let completion = self.provider.complete(&full_prompt).await?;
-            let response = self.parse_response(&completion)?;
 
-            // 2. EXECUTE tool calls
-            self.apply_tool_calls(&response, &mut workflow).await?;
+            // Every LLM turn spends one attempt no matter what goes wrong
+            // afterwards (parse, apply, or verification), so a flapping
+            // response can never loop for free.
+            max_attempts -= 1;
+
+            // 2. EXECUTE tool calls. Structural failures (unparseable
+            // response, dangling edge, bad YAML) are RETRIABLE: feed the
+            // error text back to the model instead of aborting (FL-9).
+            let response = match self.parse_response(&completion) {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = format!("LLM response parse error: {e:#}");
+                    eprintln!("[Agent] {msg}");
+                    last_errors.push(msg);
+                    if max_attempts == 0 {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if let Err(e) = self.apply_tool_calls(&response, &mut workflow).await {
+                let msg = format!("tool application failed: {e:#}");
+                eprintln!("[Agent] {msg}");
+                last_errors.push(msg);
+                if max_attempts == 0 {
+                    break;
+                }
+                continue;
+            }
 
             // 3. VERIFY: compile-workflow inference
-            max_attempts -= 1;
 
             // Skip verification for InferMetadata-only responses
             let has_infer = response
@@ -168,6 +244,7 @@ impl AnalystAgent {
                             workflow.graph.node_count(),
                             workflow.graph.edge_count()
                         );
+                        verified = true;
                         break;
                     }
 
@@ -192,13 +269,21 @@ impl AnalystAgent {
                     last_errors.push(err_msg);
 
                     if max_attempts == 0 {
+                        eprintln!(
+                            "[Agent] Max retries reached. Returning last workflow with errors."
+                        );
                         break;
                     }
                 }
             }
         }
 
-        Ok(workflow)
+        Ok(AnalysisOutcome {
+            workflow,
+            verified,
+            attempts_used: 3 - max_attempts,
+            last_errors,
+        })
     }
 
     // ── System prompt builder ──────────────────────────────────────────
@@ -569,39 +654,36 @@ Description: {}
         );
 
         let completion = self.provider.complete(&prompt).await?;
-        let yaml_str = crate::nodes::ai::ConfigWizard::extract_json_from_response(&completion)
-            .unwrap_or(&completion);
-
-        // Strip markdown fences and any stray "yaml"/"yml" prefix line that
-        // the LLM sometimes emits before the actual YAML document.
-        let raw = yaml_str.trim();
-        let cleaned = raw
-            .strip_prefix("```yaml")
-            .or_else(|| raw.strip_prefix("```yml"))
-            .or_else(|| raw.strip_prefix("```"))
-            .map(|s| s.strip_suffix("```").unwrap_or(s))
-            .unwrap_or(raw)
-            .trim();
-        let cleaned = {
-            let first_nl = cleaned.find('\n').unwrap_or(cleaned.len());
-            let first_line = cleaned[..first_nl].trim().to_lowercase();
-            if first_line == "yaml" || first_line == "yml" {
-                cleaned[first_nl..].trim_start_matches(['\n', '\r'])
-            } else {
-                cleaned
-            }
-        };
+        let cleaned = strip_markdown_fence(&completion);
 
         // Parse into a JSON Value. The LLM outputs a FLAT structure
         // (name/nodes[]/edges[] at the top level), NOT the nested
         // Workflow serde shape (name/id/context/graph{nodes,edges}).
+        //
+        // Shape is decided by the document itself: a `{`-leading payload is
+        // JSON, anything else is tried as a FULL YAML document first. The
+        // brace-based shared extractor only runs as a last resort — running
+        // it first would let a `config: {}` inside valid YAML be mistaken
+        // for the whole payload, silently producing an empty workflow
+        // (FL-9).
+        let parse_yaml_doc = |text: &str| -> Result<JsonValue> {
+            let yaml_val: serde_yaml::Value = serde_yaml::from_str(text)
+                .with_context(|| format!("failed to parse workflow YAML:\n{}", text))?;
+            serde_json::to_value(&yaml_val).with_context(|| "failed to convert YAML→JSON")
+        };
         let flat: JsonValue = if cleaned.starts_with('{') {
             serde_json::from_str(cleaned)
                 .with_context(|| format!("failed to parse workflow JSON: {}", cleaned))?
         } else {
-            let yaml_val: serde_yaml::Value = serde_yaml::from_str(cleaned)
-                .with_context(|| format!("failed to parse workflow YAML:\n{}", cleaned))?;
-            serde_json::to_value(&yaml_val).with_context(|| "failed to convert YAML→JSON")?
+            match parse_yaml_doc(cleaned) {
+                Ok(v) => v,
+                Err(_) => {
+                    let fallback =
+                        crate::nodes::ai::ConfigWizard::extract_json_from_response(&completion)
+                            .unwrap_or(&completion);
+                    parse_yaml_doc(strip_markdown_fence(fallback))?
+                }
+            }
         };
 
         // Build a real Workflow from the flat structure.
@@ -1026,5 +1108,147 @@ mod tests {
 
         std::env::remove_var("SWANFLOW_LUAJIT_LIBS_DIR");
         std::fs::remove_dir_all(&tmp).ok();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// B2/B3 (FL-9/FL-10): structural errors are retried; retry exhaustion is
+// reported as unverified, never as a silent success.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod agent_loop_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Fake LLM: returns canned completions in order.
+    struct ScriptedProvider {
+        calls: Vec<String>,
+        counter: AtomicUsize,
+    }
+
+    impl ScriptedProvider {
+        fn new(calls: Vec<String>) -> Arc<Self> {
+            Arc::new(Self {
+                calls,
+                counter: AtomicUsize::new(0),
+            })
+        }
+        fn num_calls(&self) -> usize {
+            self.counter.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ScriptedProvider {
+        async fn complete(&self, _prompt: &str) -> Result<String> {
+            let i = self.counter.fetch_add(1, Ordering::SeqCst);
+            self.calls
+                .get(i)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("scripted provider exhausted"))
+        }
+    }
+
+    fn make_agent(provider: Arc<ScriptedProvider>) -> (AnalystAgent, Arc<ScriptedProvider>) {
+        let registry = Arc::new(NodeRegistry::new());
+        let engine = Arc::new(SwanFlowEngine::new(registry.clone()));
+        let agent = AnalystAgent::new(provider.clone(), registry, engine);
+        (agent, provider)
+    }
+
+    /// JSON tool-call response asking for a workflow YAML.
+    const GEN_CALL: &str = r#"{"thought":"t","tool_calls":[{"name":"generate_workflow_yaml","arguments":{"description":"d"}}]}"#;
+
+    /// Flat YAML with a dangling edge → structural error at apply time.
+    /// (No `{` anywhere, so the brace extractor cannot intervene.)
+    const BAD_YAML: &str = "name: broken\nnodes:\n  - id: \"11111111-1111-1111-1111-111111111111\"\n    type_id: core.test.echo\n    config:\n      rows: 1\nedges:\n  - source: \"11111111-1111-1111-1111-111111111111\"\n    target: \"99999999-9999-9999-9999-999999999999\"\n";
+
+    /// Valid flat YAML whose node config is `{}`.
+    const GOOD_YAML_WITH_BRACES: &str = "name: ok\nnodes:\n  - id: \"11111111-1111-1111-1111-111111111111\"\n    type_id: core.test.echo\n    config: {}\nedges: []\n";
+
+    fn scripted(gen: &str, yaml: &str, turns: usize) -> Vec<String> {
+        (0..turns)
+            .flat_map(|_| {
+                let v = vec![gen.to_string(), yaml.to_string()];
+                v
+            })
+            .collect()
+    }
+
+    /// B2: a structural error from apply_tool_calls must be retried, not
+    /// propagated. Old code: run_analysis() -> Err after 2 LLM calls.
+    /// New code: consumes all 3 attempts, returns Ok (unverified workflow).
+    #[tokio::test]
+    async fn b2_structural_error_is_retried_not_propagated() {
+        let (agent, provider) = make_agent(ScriptedProvider::new(scripted(GEN_CALL, BAD_YAML, 3)));
+        let res = agent.run_analysis("build something").await;
+        assert!(res.is_ok(), "structural error must not abort the loop");
+        assert_eq!(
+            provider.num_calls(),
+            6,
+            "all 3 attempts must be spent on retries"
+        );
+    }
+
+    /// B2 (hijack variant): a valid YAML doc containing `config: {}` must
+    /// not be reduced to the brace extractor's `{}` (empty workflow).
+    #[tokio::test]
+    async fn b2_yaml_config_braces_do_not_steal_document() {
+        let (agent, _provider) = make_agent(ScriptedProvider::new(scripted(
+            GEN_CALL,
+            GOOD_YAML_WITH_BRACES,
+            3,
+        )));
+        let wf = agent.run_analysis("build something").await.unwrap();
+        assert_eq!(
+            wf.graph.node_count(),
+            1,
+            "the YAML document must win over a stray {{}} brace match"
+        );
+    }
+
+    /// B3: exhausted retries → verified=false with the remaining errors,
+    /// and the compatible wrapper still returns a workflow.
+    #[tokio::test]
+    async fn b3_retry_exhaustion_reports_unverified() {
+        let (agent, _provider) = make_agent(ScriptedProvider::new(scripted(GEN_CALL, BAD_YAML, 3)));
+        let outcome = agent
+            .run_analysis_with_status("build something")
+            .await
+            .unwrap();
+        assert!(
+            !outcome.verified,
+            "exhausted retries must not claim verified"
+        );
+        assert_eq!(outcome.attempts_used, 3);
+        assert!(
+            !outcome.last_errors.is_empty(),
+            "remaining errors must be surfaced"
+        );
+        assert!(
+            outcome.last_errors.join(" ").contains("not found"),
+            "structural error text must survive into last_errors: {:?}",
+            outcome.last_errors
+        );
+        let wf = agent.run_analysis("compat").await;
+        // provider is exhausted → hard Err from the provider is acceptable;
+        // the point here is only that the API still compiles and routes.
+        let _ = wf;
+    }
+
+    /// B3: a clean turn (no tool calls, empty workflow infers fine) →
+    /// verified=true, one attempt.
+    #[tokio::test]
+    async fn b3_clean_run_reports_verified() {
+        let calls = vec![r#"{"thought":"ok","tool_calls":[]}"#.to_string()];
+        let (agent, provider) = make_agent(ScriptedProvider::new(calls));
+        let outcome = agent
+            .run_analysis_with_status("nothing to do")
+            .await
+            .unwrap();
+        assert!(outcome.verified, "clean infer must mark verified");
+        assert_eq!(outcome.attempts_used, 1);
+        assert!(outcome.last_errors.is_empty());
+        assert_eq!(provider.num_calls(), 1);
     }
 }

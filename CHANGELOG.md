@@ -45,6 +45,30 @@ SemVer. One entry per change, committed in the same PR as the change.
   `fatal: No url found for submodule path 'zeroclaw'`.
 - `DuckDBWriteSinkExec` now coalesces multi-partition inputs before
   writing (Bug-7 family) (#2).
+- `aggregate` node: the structured `aggregations` config
+  (`{group_by, aggregations}`) is now accepted and lowered to SQL.
+  Previously it was silently ignored — the workflow ran to exit 0 with a
+  missing aggregation column. Unknown config keys, and mixing `aggs` with
+  `aggregations`, are now rejected with a valid-fields message. The
+  SQL-fragment `aggs` form is unchanged.
+- Agent self-healing loop: structural errors (dangling edges, malformed
+  workflow YAML) are now fed back to the model and retried instead of
+  aborting after the first failed attempt. Workflow text is parsed as a
+  YAML document first, so a `config: {}` value inside a full workflow no
+  longer hijacks the brace-extraction path and silently produces an empty
+  workflow.
+- Agent runs that exhaust their verification retries no longer report a
+  false success: `swanflow agent analyze` now prints the collected errors,
+  saves the workflow with `agent_verified: false`, and exits with code 2
+  (verified runs are unchanged, still exit 0). `agent approve` warns when
+  approving an unverified run (advisory only, never blocks).
+- Local LLM endpoint URLs with a path (e.g. `--endpoint
+  http://127.0.0.1:15999/v1`) are now probed and rebuilt correctly: the
+  requested port is no longer dropped and the path is preserved.
+- MCP `execute_sql` now returns the actual row data (`rows`, `row_count`,
+  `truncated`) instead of only a row count, so model tool results contain
+  data to work with. Row output is capped at `max_rows_per_node`
+  (default 10,000), consistent with `read_node_outputs`.
 
 ### Changed
 - ADR-014 Stage 4: webhook push triggers for CDC pipelines (#1).
