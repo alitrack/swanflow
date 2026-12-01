@@ -419,22 +419,39 @@ pub fn expand_templates(wf: &mut Workflow, base_dir: Option<&Path>) -> Result<()
         //     both branches into the same query;
         //   * an approved workflow could otherwise be re-pointed by call-side
         //     params, which is SQL injection through a reviewed artifact.
-        let rendered: Vec<(String, String)> = tpl
-            .params
-            .iter()
-            .filter_map(|p| {
-                resolved
-                    .get(&p.name)
-                    .and_then(|v| p.kind.render_literal(&p.name, v).ok())
-                    .map(|lit| (p.name.clone(), lit))
-            })
-            .collect();
+        // Fail closed: a param that cannot be rendered as a literal aborts
+        // expansion. Leaving `{{name}}` behind would hand the value back to the
+        // engine's runtime templating, which does fill it from call-side params
+        // (`execute_with_params` merges them into the context).
+        let mut rendered: Vec<(String, String)> = Vec::with_capacity(tpl.params.len());
+        for p in &tpl.params {
+            let value = resolved
+                .get(&p.name)
+                .ok_or_else(|| anyhow!("template '{spec}': @param '{}' has no value", p.name))?;
+            let literal = p.kind.render_literal(&p.name, value).map_err(|e| {
+                anyhow!(
+                    "template '{spec}': @param '{}' cannot be inlined ({e}) — \
+                     the workflow would fall back to runtime templating",
+                    p.name
+                )
+            })?;
+            rendered.push((p.name.clone(), literal));
+        }
 
         // Main node: rewrite {{ input_name }} -> "input_0", then inline params.
         let input_name = &tpl.inputs[0];
         let mut main_query = substitute(&tpl.body, input_name, "\"input_0\"");
         for (name, literal) in &rendered {
             main_query = substitute(&main_query, name, literal);
+        }
+        // Nothing may be left for runtime templating: whatever still looks like
+        // `{{ ... }}` here would be filled by the engine from call-side params.
+        if let Some(rest) = main_query.split("{{").nth(1) {
+            let placeholder = rest.split("}}").next().unwrap_or(rest).trim();
+            return Err(anyhow!(
+                "template '{spec}': unresolved placeholder '{{{{{placeholder}}}}}' in body \
+                 after expansion — declare it as @param or use the @input name"
+            ));
         }
         // Scope generated ids to the referencing node, not the template spec:
         // two nodes pointing at the same .sql must not collide in the graph.
@@ -475,6 +492,16 @@ pub fn expand_templates(wf: &mut Workflow, base_dir: Option<&Path>) -> Result<()
             let mut test_sql = substitute(&test.sql, "result", "\"input_0\"");
             for (name, literal) in &rendered {
                 test_sql = substitute(&test_sql, name, literal);
+            }
+            // Same fail-closed rule as the body: a leftover placeholder in a
+            // data test would be filled from call-side params at run time.
+            if let Some(rest) = test_sql.split("{{").nth(1) {
+                let placeholder = rest.split("}}").next().unwrap_or(rest).trim();
+                return Err(anyhow!(
+                    "template '{spec}': unresolved placeholder '{{{{{placeholder}}}}}' in \
+                     data test '{}' after expansion",
+                    test.name
+                ));
             }
             // The label and test name land inside a SQL string literal: escape
             // them so an apostrophe cannot break out of the error message.
@@ -747,7 +774,7 @@ GROUP BY ALL
         let (dir, path) = template_dir();
         let sql = "-- @label Tight\n-- @input orders\n-- @param minimum: number = 0\n\
              -- @test tight: SELECT * FROM {{result}} WHERE revenue <= 0\n\
-             SELECT region, SUM(amount) AS revenue FROM {{ input }} WHERE amount >= {{minimum}} GROUP BY region";
+             SELECT region, SUM(amount) AS revenue FROM {{ orders }} WHERE amount >= {{minimum}} GROUP BY region";
         must(std::fs::write(&path, sql).map_err(std::convert::Into::into));
         let mut wf = workflow_with_template(json!({ "template": "revenue.sql" }));
         must(expand_templates(&mut wf, Some(dir.path())));
@@ -848,6 +875,48 @@ GROUP BY ALL
         // escape the backslash" would corrupt data instead of helping.
         // Measured: `'back\''; SELECT 777; --'` returns one 34-char value.
         assert_eq!(must(kind.render_literal("p", &json!("x\\'"))), "'x\\'''");
+    }
+
+    #[test]
+    fn unrenderable_param_fails_expansion_instead_of_leaking_placeholder() {
+        // pi verify round: a `column` param carrying an injection payload passes
+        // validate_value (it *is* a string) but cannot be a literal. Before the
+        // fix the failure was swallowed by `.ok()`, `{{dimension}}` stayed in the
+        // pinned SQL, and the engine's runtime templating would have filled it
+        // from call-side params at launch.
+        let (dir, path) = template_dir();
+        let sql = "-- @label Picky\n-- @input orders\n-- @param dimension: column(orders) = region\n\
+             SELECT {{dimension}}, SUM(amount) AS revenue FROM {{ orders }} GROUP BY 1";
+        must(std::fs::write(&path, sql).map_err(std::convert::Into::into));
+        let mut wf = workflow_with_template(json!({
+            "template": "revenue.sql",
+            "params": { "dimension": "region FROM t; DROP TABLE x --" }
+        }));
+        let err = match expand_templates(&mut wf, Some(dir.path())) {
+            Ok(_) => panic!("payload must abort expansion"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("cannot be inlined"), "got: {msg}");
+        assert!(msg.contains("dimension"), "got: {msg}");
+    }
+
+    #[test]
+    fn unresolved_placeholder_in_body_is_rejected() {
+        // Anything left as `{{...}}` after expansion would be resolved by the
+        // engine from call-side params, so it is an error, not a feature.
+        let (dir, path) = template_dir();
+        let sql = "-- @label Stray\n-- @input orders\n\
+             SELECT * FROM {{ orders }} WHERE amount >= {{ undefined_param }}";
+        must(std::fs::write(&path, sql).map_err(std::convert::Into::into));
+        let mut wf = workflow_with_template(json!({ "template": "revenue.sql" }));
+        let err = match expand_templates(&mut wf, Some(dir.path())) {
+            Ok(_) => panic!("stray placeholder must abort expansion"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("unresolved placeholder"), "got: {msg}");
+        assert!(msg.contains("undefined_param"), "got: {msg}");
     }
 
     #[test]

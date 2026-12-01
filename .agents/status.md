@@ -67,7 +67,11 @@
 - 门挡协议远端，不挡本机 actor——能跑 shell 的人本来就能 `swanflow run`、改 store、
   甚至自己执行 `swanflow mcp approve`。文件审批的固有上限。
 - "一次执行" = 进程内一次、跨崩溃至少一次（执行成功与落盘之间崩溃会留下可重跑的
-  `Approved`）。
+  `Approved`）。两个都持 `Approved` 的**活进程**在同一决策期仍可能双发射（文件里的
+  `Executing` 不覆盖内存态）——靠人工确认单一 approver 进程避免。
+- 模板参数在**展开期**内联成字面量，不做运行时回填：`render_literal` 失败即失败
+  （fail-closed），展开后残留任何 `{{ ... }}` 也直接报错——否则 call-side `params` 会经
+  `execute_with_params` 的 context 合并回填进已批准查询。
 - `Approved` 无 TTL（人已决策，长期 armed）。
 - `unregister_workflow` 无门可删任意注册项（DoS 面，存量，未处理）。
 
