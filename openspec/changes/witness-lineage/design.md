@@ -59,7 +59,13 @@ explain_value(node_id, output_key, column) -> {
 5. **指纹不变**：lineage 开启前后，同一输入的 provenance 指纹逐字节一致（防回归）。
 6. **覆盖率带分母**：报告格式 `k/N 算子类型已覆盖`，自由 SQL 另列（不混算）。
 
-## 5. 与既有系统的交互
+## 5. 报告诚实口径（W4 文档纪律）
+
+1. **两分法**：「变了没」（provenance 指纹）与「为什么」（lineage）是两个产品主张，所有文档不得混用词——指纹章节不承诺解释，lineage 章节不承诺防漂移。
+2. **覆盖矩阵必须带分母**：报告 `k/N`，自由 SQL 另列（学 Duckpad："14/14 覆盖"实际是引导式表单的自由 SQL 另算——分母不说谎，覆盖率才有意义）。
+3. **环境快照非现状**：VALIDATION 类报告记录的是**当时环境下的具体结果**，不是 CI 现状（学 Duckpad 原句 "Reports record specific environments; they are not the current CI status"）。报告头部带 run_id + 时间戳 + 指纹，读者可自行复核。
+
+## 6. 与既有系统的交互
 
 - `verified_swap` / deploy 白名单：lineage 覆盖率**不进** swap 判定（避免把"可解释"变成"可发布"的隐性门槛），但白名单输出报告要列覆盖率；
 - MCP 面：`explain_value` 可作为只读工具暴露（与 `execute_sql` 的只读守卫同级），不进审批门（零副作用）；
