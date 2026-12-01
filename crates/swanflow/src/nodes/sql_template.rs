@@ -216,7 +216,19 @@ pub fn parse_template(text: &str) -> Result<SqlTemplate> {
             None => (rest, ""),
         };
         match keyword {
-            "label" => tpl.label = Some(arg.to_string()),
+            "label" => {
+                // The label is pasted into the guard's error() string literal and
+                // the whole query is still run through engine templating, so a
+                // placeholder here would be filled from call-side params — inside
+                // a quoted literal, where a quote could break out.
+                if arg.contains("{{") || arg.contains("${") {
+                    return Err(anyhow!(
+                        "line {}: @label must be literal text (no template placeholders)",
+                        lineno + 1
+                    ));
+                }
+                tpl.label = Some(arg.to_string())
+            }
             "description" => tpl.description = Some(arg.to_string()),
             "input" => {
                 if seen_input {
@@ -267,6 +279,14 @@ pub fn parse_template(text: &str) -> Result<SqlTemplate> {
                 };
                 if name.is_empty() {
                     return Err(anyhow!("line {}: @test needs a name", lineno + 1));
+                }
+                // Same reason as @label: the test name is pasted into the guard's
+                // error() literal and the query still goes through templating.
+                if name.contains("{{") || name.contains("${") {
+                    return Err(anyhow!(
+                        "line {}: @test name must be literal text (no template placeholders)",
+                        lineno + 1
+                    ));
                 }
                 if inline.is_empty() {
                     return Err(anyhow!(
@@ -622,6 +642,28 @@ GROUP BY ALL
     }
 
     #[test]
+    fn label_and_test_name_must_be_literal_text() {
+        // sigil's delta nit, taken seriously: the label lands inside the guard's
+        // error('...') literal while the query still goes through engine
+        // templating, so a placeholder there would be filled from call-side
+        // params — inside a quoted literal, where a quote breaks out.
+        let bad_label = "-- @label {{evil}}\n-- @input orders\nSELECT * FROM {{ orders }}";
+        let err = match parse_template(bad_label) {
+            Ok(_) => panic!("placeholder in @label must be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("@label"), "got: {err}");
+
+        let bad_test =
+            "-- @input orders\n-- @test {{x}}: SELECT * FROM {{ result }}\nSELECT * FROM {{ orders }}";
+        let err = match parse_template(bad_test) {
+            Ok(_) => panic!("placeholder in @test name must be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("@test name"), "got: {err}");
+    }
+
+    #[test]
     fn parse_directives_full_set() {
         let tpl = must(parse_template(TPL));
         assert_eq!(tpl.label.as_deref(), Some("Revenue breakdown"));
@@ -885,7 +927,8 @@ GROUP BY ALL
         // pinned SQL, and the engine's runtime templating would have filled it
         // from call-side params at launch.
         let (dir, path) = template_dir();
-        let sql = "-- @label Picky\n-- @input orders\n-- @param dimension: column(orders) = region\n\
+        let sql =
+            "-- @label Picky\n-- @input orders\n-- @param dimension: column(orders) = region\n\
              SELECT {{dimension}}, SUM(amount) AS revenue FROM {{ orders }} GROUP BY 1";
         must(std::fs::write(&path, sql).map_err(std::convert::Into::into));
         let mut wf = workflow_with_template(json!({

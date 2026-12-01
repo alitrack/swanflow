@@ -71,7 +71,9 @@
   `Executing` 不覆盖内存态）——靠人工确认单一 approver 进程避免。
 - 模板参数在**展开期**内联成字面量，不做运行时回填：`render_literal` 失败即失败
   （fail-closed），展开后残留任何 `{{ ... }}` 也直接报错——否则 call-side `params` 会经
-  `execute_with_params` 的 context 合并回填进已批准查询。
+  `execute_with_params` 的 context 合并回填进已批准查询。`@label` / `@test` 名必须是
+  纯文本（它们会进守卫的 error() 字面量）。`${context.*}` 仍按 ADR-014 保留为**显式
+  审查面**：模板里写它是有意的、审批者看得见，不在 fail-closed 拦截范围内。
 - `Approved` 无 TTL（人已决策，长期 armed）。
 - `unregister_workflow` 无门可删任意注册项（DoS 面，存量，未处理）。
 
