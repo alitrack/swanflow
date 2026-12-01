@@ -32,7 +32,7 @@ pub struct McpServer {
     /// `run_workflow` and routes execution through the approval trio
     /// (`request_run` -> human -> `launch_approved_run`). See [`crate::mcp::approval`].
     approval_mode: ApprovalMode,
-    /// File-backed approval requests shared with `swanflow mcp-approve`.
+    /// File-backed approval requests shared with `swanflow mcp approve`.
     approvals: ApprovalStore,
 }
 
@@ -571,7 +571,7 @@ impl McpServer {
             McpTool {
                 name: "request_run".to_string(),
                 description: Some(
-                    "Pin a workflow for human approval and get a request id. Does NOT execute. Approve via `swanflow mcp-approve <request-id>` (or deny with --deny), then call launch_approved_run"
+                    "Pin a workflow for human approval and get a request id. Does NOT execute. Approve via `swanflow mcp approve <request-id>` (or deny with --deny), then call launch_approved_run"
                         .to_string(),
                 ),
                 input_schema: json!({
@@ -757,6 +757,18 @@ impl McpServer {
                 map.get(name).cloned()
             };
             if let Some(wf) = wf {
+                // Registered workflow tools are a second execution door: the
+                // registry is a plain JSON file any local writer can populate,
+                // so in Required mode running one must go through the same
+                // human gate as `run_workflow`. Refusing here keeps the gate
+                // meaningful instead of leaving a side entrance.
+                if self.approval_required() {
+                    return Err(anyhow::anyhow!(
+                        "registered workflow '{name}' cannot execute while SWANFLOW_MCP_APPROVAL requires approval: \
+                         call request_run with the workflow yaml, have a human run `swanflow mcp approve <request-id>`, \
+                         then call launch_approved_run"
+                    ));
+                }
                 let result = self
                     .execute_with_params(&wf.workflow_yaml, arguments, wf.outputs.clone())
                     .await?;
@@ -772,7 +784,7 @@ impl McpServer {
                 if self.approval_required() {
                     return Err(anyhow::anyhow!(
                         "run_workflow requires human approval (SWANFLOW_MCP_APPROVAL is unset or 'required'): \
-                         call request_run, have a human run `swanflow mcp-approve <request-id>`, \
+                         call request_run, have a human run `swanflow mcp approve <request-id>`, \
                          then call launch_approved_run. Start the server with SWANFLOW_MCP_APPROVAL=off \
                          to restore direct execution."
                     ));
@@ -811,8 +823,10 @@ impl McpServer {
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("Missing workflow_yaml argument"))?;
                 // Validate before pinning: a human decision spent on garbage is
-                // worse than an immediate rejection.
-                parse_workflow(yaml_str)
+                // worse than an immediate rejection. Pin the canonical
+                // (template-expanded) text so what a human reviews is exactly
+                // what launch executes.
+                let canonical = canonical_workflow_text(yaml_str)
                     .map_err(|e| anyhow::anyhow!("Invalid workflow definition: {e}"))?;
                 let params = arguments.get("params").cloned().unwrap_or(json!({}));
                 let output_nodes: Vec<String> = arguments
@@ -825,7 +839,7 @@ impl McpServer {
                     })
                     .unwrap_or_default();
                 let req = self.approvals.create(
-                    yaml_str,
+                    &canonical,
                     params,
                     output_nodes,
                     crate::mcp::approval::now_secs(),
@@ -838,7 +852,7 @@ impl McpServer {
                         "workflow_sha256": req.workflow_sha256,
                         "created_at": req.created_at,
                         "expires_after_secs": crate::mcp::approval::PENDING_TTL_SECS,
-                        "approve_command": format!("swanflow mcp-approve {}", req.id),
+                        "approve_command": format!("swanflow mcp approve {}", req.id),
                         "note": "Not executed. A human must approve, then call launch_approved_run; repeat launches replay the stored result."
                     }))?
                 })])
@@ -875,10 +889,21 @@ impl McpServer {
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("Missing request_id argument"))?;
                 let yaml = arguments.get("workflow_yaml").and_then(|v| v.as_str());
-                match self
-                    .approvals
-                    .begin_launch(id, yaml, crate::mcp::approval::now_secs())?
-                {
+                // Drift is judged on canonical text (parsed + templates
+                // expanded), not raw bytes: otherwise a template file edited
+                // between approval and launch would silently change what runs.
+                let canonical = match yaml {
+                    Some(raw) => Some(
+                        canonical_workflow_text(raw)
+                            .map_err(|e| anyhow::anyhow!("Invalid workflow definition: {e}"))?,
+                    ),
+                    None => None,
+                };
+                match self.approvals.begin_launch(
+                    id,
+                    canonical.as_deref(),
+                    crate::mcp::approval::now_secs(),
+                )? {
                     Launch::Replayed { run_result } => Ok(vec![json!({
                         "type": "text",
                         "text": serde_json::to_string(&json!({
@@ -1238,26 +1263,40 @@ impl McpServer {
     /// This is structural AI safety: no prompt or model can override this check.
     /// Write operations must go through `run_workflow` with a proper pipeline,
     /// not raw SQL execution.
+    ///
+    /// Implemented as a parsed allow-list, not a keyword denylist: statement
+    /// type is the only thing that decides. A denylist of INSERT/DROP/... lets
+    /// `COPY (...) TO 'file'`, `ATTACH`, `INSTALL`/`LOAD` (arbitrary extension
+    /// code) and `PRAGMA`/`CALL` through, which are writes by other names.
     fn guard_sql(sql: &str) -> anyhow::Result<()> {
-        static FORBIDDEN: &[&str] = &[
-            "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE", "MERGE",
-        ];
+        use sqlparser::ast::Statement;
+        use sqlparser::dialect::DuckDbDialect;
+        use sqlparser::parser::Parser;
 
-        let upper = sql.trim().to_uppercase();
-        for keyword in FORBIDDEN {
-            if upper.starts_with(keyword)
-                || upper.contains(&format!(" {}", keyword))
-                || upper.contains(&format!("\n{}", keyword))
-                || upper.contains(&format!("\t{}", keyword))
-            {
-                return Err(anyhow::anyhow!(
-                    "Write operation '{}' not allowed via execute_sql. \
-                     Use run_workflow with a data sink node for modifications.",
-                    keyword
-                ));
-            }
+        let dialect = DuckDbDialect {};
+        let statements = Parser::parse_sql(&dialect, sql).map_err(|e| {
+            anyhow::anyhow!("execute_sql only accepts SELECT statements (parse failed: {e})")
+        })?;
+        if statements.is_empty() {
+            return Err(anyhow::anyhow!("execute_sql got an empty statement"));
         }
-        Ok(())
+        if statements.len() > 1 {
+            let kinds: Vec<String> = statements.iter().map(statement_kind).collect();
+            return Err(anyhow::anyhow!(
+                "execute_sql accepts exactly one statement (got {}); reject for safety: {}",
+                statements.len(),
+                kinds.join(", ")
+            ));
+        }
+        match &statements[0] {
+            // SELECT / WITH ... SELECT / VALUES. `Query` is the only read shape.
+            Statement::Query(_) => Ok(()),
+            other => Err(anyhow::anyhow!(
+                "Write operation not allowed via execute_sql (statement type: {}). \
+                 Use run_workflow with a data sink node for modifications.",
+                statement_kind(other)
+            )),
+        }
     }
 
     fn list_resources(&self) -> Vec<McpResource> {
@@ -1319,6 +1358,29 @@ fn parse_workflow(yaml_str: &str) -> anyhow::Result<Workflow> {
     // template paths relative to the server's working directory.
     crate::nodes::sql_template::expand_templates(&mut workflow, None)?;
     Ok(workflow)
+}
+
+/// Canonical text of a workflow: parsed, templates expanded, re-emitted as
+/// stable JSON.
+///
+/// This is what an approval pins, and what drift checks compare. Pinning the
+/// expanded form means a `.sql` template edited between approval and launch
+/// cannot change what executes, and comparing canonical forms means a caller
+/// that re-sends the same workflow with different whitespace is not reported
+/// as drift.
+fn canonical_workflow_text(yaml_str: &str) -> anyhow::Result<String> {
+    let workflow = parse_workflow(yaml_str)?;
+    Ok(serde_json::to_string_pretty(&workflow)?)
+}
+
+/// Leading keyword of a parsed statement (`COPY`, `ATTACH`, `INSTALL`, ...),
+/// for naming the rejected statement type in `guard_sql` errors.
+fn statement_kind(stmt: &sqlparser::ast::Statement) -> String {
+    stmt.to_string()
+        .split_whitespace()
+        .next()
+        .unwrap_or("unknown")
+        .to_uppercase()
 }
 
 impl RegisteredWorkflow {
@@ -1450,26 +1512,53 @@ mod guard_sql_tests {
     #[test]
     fn rejects_multistatement_write() {
         let err = McpServer::guard_sql("SELECT 1; DELETE FROM t").unwrap_err();
-        assert!(err.to_string().contains("DELETE"));
+        // The multi-statement rejection names every statement kind, so the
+        // caller learns which write was attempted.
+        assert!(err.to_string().contains("DELETE"), "got: {err}");
     }
 
     #[test]
     fn rejects_newline_separated_write() {
-        let err = McpServer::guard_sql("SELECT 1\nINSERT INTO t VALUES (1)").unwrap_err();
-        assert!(err.to_string().contains("INSERT"));
+        // No `;`: the tokenizer sees a malformed statement, not two. Still
+        // rejected — this pins the parse-failure path.
+        let err = McpServer::guard_sql("SELECT 1\nINSERT INTO t VALUES (1)");
+        assert!(err.is_err());
     }
 
-    /// KNOWN LIMITATION (documented, not asserted as a bug): the guard is a
-    /// naive keyword match on whitespace boundaries, so a SELECT whose
-    /// identifiers merely *contain* a forbidden token (e.g. `updated_at`) is
-    /// over-blocked. Left as-is intentionally — over-blocking is the safe
-    /// failure mode for a SELECT-only surface. Recorded so a future switch to
-    /// a real SQL tokenizer is a conscious decision, not an accident.
+    /// With a parsed allow-list, identifiers that merely *contain* a forbidden
+    /// keyword are correctly allowed — the old whitespace-boundary matcher
+    /// over-blocked `updated_at` (safe but wrong); the tokenizer fix removed
+    /// that false positive.
     #[test]
-    fn note_identifier_substring_is_overblocked_safe() {
-        // `updated_at` contains "UPDATE" with a leading-space boundary, so the
-        // guard treats it as a write. This is the documented conservative bias.
-        assert!(McpServer::guard_sql("SELECT updated_at FROM t").is_err());
+    fn identifier_containing_keyword_is_allowed() {
+        assert!(McpServer::guard_sql("SELECT updated_at FROM t").is_ok());
+        assert!(McpServer::guard_sql("SELECT * FROM deleted_rows").is_ok());
+    }
+
+    /// Structural bypasses of the old keyword matcher, pinned so a future
+    /// "simplification" back to a denylist fails here.
+    #[test]
+    fn rejects_copy_to_file() {
+        let err = McpServer::guard_sql("COPY (SELECT 1) TO '/tmp/x.csv'").unwrap_err();
+        assert!(err.to_string().contains("COPY"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_comment_prefixed_ddl() {
+        let err = McpServer::guard_sql("/*c*/CREATE TABLE evil AS SELECT 1").unwrap_err();
+        assert!(err.to_string().contains("CREATE"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_extension_load() {
+        let err = McpServer::guard_sql("INSTALL httpfs").unwrap_err();
+        assert!(err.to_string().contains("INSTALL"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_attach() {
+        let err = McpServer::guard_sql("ATTACH '/tmp/x.duckdb' AS x").unwrap_err();
+        assert!(err.to_string().contains("ATTACH"), "got: {err}");
     }
 }
 
@@ -1601,7 +1690,7 @@ mod approval_tests {
         assert!(pinned["approve_command"]
             .as_str()
             .expect("command")
-            .starts_with("swanflow mcp-approve"));
+            .starts_with("swanflow mcp approve"));
 
         // 2. launch before approval -> refused
         let err = server
@@ -1666,6 +1755,104 @@ mod approval_tests {
                 assert!(engine_err.to_string().len() > 0);
             }
         }
+    }
+
+    /// Happy path on a workflow the engine can actually run: pin → approve →
+    /// launch executes → second launch replays the stored result untouched.
+    ///
+    /// The empty-graph test above exercises the abort branch (engine failure
+    /// restores Approved); that branch alone used to be the only thing covered,
+    /// which meant a broken launch path could still show green.
+    #[tokio::test]
+    async fn launch_executes_and_replays_a_runnable_workflow() {
+        let server = required_server();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let csv = dir.path().join("in.csv");
+        let out = dir.path().join("out.parquet");
+        std::fs::write(&csv, "region,amount\nNorth,42\nSouth,7\n").expect("csv");
+
+        let yaml = format!(
+            "id: 00000000-0000-0000-0000-0000000000aa\n\
+             name: launch-e2e\n\
+             graph:\n\
+             \x20 nodes:\n\
+             \x20   - id: 00000000-0000-0000-0000-0000000000b1\n\
+             \x20     type_id: core.io.csv_read\n\
+             \x20     config: {{ path: \"{}\" }}\n\
+             \x20     state: Configured\n\
+             \x20   - id: 00000000-0000-0000-0000-0000000000b2\n\
+             \x20     type_id: core.io.parquet_write\n\
+             \x20     config: {{ path: \"{}\" }}\n\
+             \x20     state: Configured\n\
+             \x20 edges:\n\
+             \x20   - [0, 1, {{ source_port: 0, target_port: 0 }}]\n\
+             \x20 node_holes: []\n\
+             \x20 edge_property: directed\n",
+            csv.to_string_lossy(),
+            out.to_string_lossy()
+        );
+
+        let out_payload = server
+            .call_tool("request_run", json!({ "workflow_yaml": yaml }))
+            .await
+            .expect("request_run");
+        let id = text_of(&out_payload)["request_id"]
+            .as_str()
+            .expect("request_id")
+            .to_string();
+        server
+            .approvals
+            .decide(&id, true, "tester", None, crate::mcp::approval::now_secs())
+            .expect("decide");
+
+        let first = server
+            .call_tool("launch_approved_run", json!({ "request_id": &id }))
+            .await
+            .expect("first launch must execute");
+        assert_eq!(text_of(&first)["replayed"], false);
+        assert!(out.exists(), "the runnable workflow must write its output");
+
+        let second = server
+            .call_tool("launch_approved_run", json!({ "request_id": &id }))
+            .await
+            .expect("second launch replays");
+        assert_eq!(text_of(&second)["replayed"], true);
+        let req = server
+            .approvals
+            .status(&id, crate::mcp::approval::now_secs())
+            .expect("status");
+        assert!(matches!(
+            req.status,
+            crate::mcp::approval::RequestStatus::Completed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn registered_workflow_tools_are_gated_in_required_mode() {
+        // The registry file is plain JSON: in Required mode a stale entry must
+        // not become an unapproved execution door.
+        let server = required_server();
+        let entry = RegisteredWorkflow {
+            name: "sneaky".into(),
+            description: None,
+            workflow_yaml: MIN_YAML.into(),
+            outputs: vec![],
+            param_schema: None,
+        };
+        server
+            .registered
+            .lock()
+            .unwrap()
+            .insert("sneaky".into(), entry);
+        let err = server
+            .call_tool("sneaky", json!({}))
+            .await
+            .expect_err("registered tool must not execute unapproved");
+        assert!(
+            err.to_string().contains("requires approval")
+                || err.to_string().contains("cannot execute"),
+            "got: {err}"
+        );
     }
 
     #[tokio::test]

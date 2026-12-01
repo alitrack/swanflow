@@ -4,7 +4,7 @@
 //! `launch_approved_run`): a workflow sent over MCP is *never* executed on
 //! arrival. `request_run` pins the workflow text with a SHA-256 and returns a
 //! request id; a human approves or denies it outside the protocol (plain CLI:
-//! `swanflow mcp-approve <id>`); `launch_approved_run` consumes the decision
+//! `swanflow mcp approve <id>`); `launch_approved_run` consumes the decision
 //! exactly once and replays the stored result on repeat calls (idempotent).
 //!
 //! The store is a single JSON file so the human side needs no UI and no
@@ -102,6 +102,17 @@ pub struct ApprovalRequest {
     pub decided_by: Option<String>,
     #[serde(default)]
     pub decision_note: Option<String>,
+    /// PID of the server process that armed the launch. Startup recovery only
+    /// folds `Executing` back to `Approved` when this process is gone: a live
+    /// owner means the run is genuinely in flight and must not be re-armed.
+    #[serde(default)]
+    pub executing_pid: Option<u32>,
+}
+
+/// Whether a PID is still running (Linux `/proc` probe; unknown PIDs are
+/// treated as dead so a crash always recovers).
+fn pid_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
 impl ApprovalRequest {
@@ -148,14 +159,21 @@ impl ApprovalStore {
         if let Ok(text) = std::fs::read_to_string(&path) {
             match serde_json::from_str::<BTreeMap<String, ApprovalRequest>>(&text) {
                 Ok(map) => {
-                    // Crash recovery: a stale Executing was interrupted mid-run
-                    // and its side effects are unknown — fold back to Approved
-                    // so a human can re-decide or re-launch deliberately.
+                    // Crash recovery: a stale Executing whose owner process is
+                    // gone was interrupted mid-run and its side effects are
+                    // unknown — fold back to Approved so a human can re-decide.
+                    // A still-live owner keeps the record Executing: folding it
+                    // would let a second process double-launch a running run.
                     requests = map
                         .into_iter()
                         .map(|(k, mut v)| {
                             if matches!(v.status, RequestStatus::Executing) {
-                                v.status = RequestStatus::Approved;
+                                let owner_dead =
+                                    v.executing_pid.map(|p| !pid_alive(p)).unwrap_or(true);
+                                if owner_dead {
+                                    v.status = RequestStatus::Approved;
+                                    v.executing_pid = None;
+                                }
                             }
                             (k, v)
                         })
@@ -189,7 +207,12 @@ impl ApprovalStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let text = serde_json::to_string_pretty(&*map)?;
-        std::fs::write(&self.path, text)?;
+        // Write-then-rename: a torn write would otherwise lose every pending
+        // approval (the corrupt-file path moves the store aside and starts
+        // empty). Rename is atomic on the same filesystem.
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
 
@@ -213,6 +236,7 @@ impl ApprovalStore {
             decided_at: None,
             decided_by: None,
             decision_note: None,
+            executing_pid: None,
         };
         self.requests
             .lock()
@@ -273,7 +297,7 @@ impl ApprovalStore {
     }
 
     /// Merge decisions made by the approval CLI into memory. The approval
-    /// decision is written by a different process (`swanflow mcp-approve`),
+    /// decision is written by a different process (`swanflow mcp approve`),
     /// so the server must re-read the store before arming a launch. Only
     /// `Pending -> Approved/Denied` transitions are merged: execution states
     /// (Executing/Completed) are owned by this process and are never clobbered
@@ -341,6 +365,7 @@ impl ApprovalStore {
             }),
             RequestStatus::Approved => {
                 req.status = RequestStatus::Executing;
+                req.executing_pid = Some(std::process::id());
                 // Persist the armed state: a crash mid-execution leaves the
                 // file in Executing, which startup recovery folds back to
                 // Approved. Without this the file would still say Approved and
@@ -367,6 +392,7 @@ impl ApprovalStore {
                 .get_mut(id)
                 .ok_or_else(|| anyhow!("unknown approval request '{id}'"))?;
             req.status = RequestStatus::Completed { run_result };
+            req.executing_pid = None;
         }
         self.persist()
     }
@@ -383,6 +409,7 @@ impl ApprovalStore {
                 .ok_or_else(|| anyhow!("unknown approval request '{id}'"))?;
             if matches!(req.status, RequestStatus::Executing) {
                 req.status = RequestStatus::Approved;
+                req.executing_pid = None;
             }
         }
         self.persist()
@@ -408,7 +435,7 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// CLI entry for `swanflow mcp-approve`. Decides (or lists) and persists.
+/// CLI entry for `swanflow mcp approve`. Decides (or lists) and persists.
 pub fn cli_approve(
     store_path: &Path,
     request_id: Option<&str>,
@@ -434,10 +461,30 @@ pub fn cli_approve(
                 r.workflow_yaml.len()
             );
         }
-        println!("Decide with: swanflow mcp-approve <request-id> [--deny --reason \"...\"]");
+        println!("Decide with: swanflow mcp approve <request-id> [--deny --reason \"...\"]");
         return Ok(());
     }
-    let id = request_id.ok_or_else(|| anyhow!("mcp-approve needs a <request-id> (or --list)"))?;
+    let id = request_id.ok_or_else(|| anyhow!("mcp approve needs a <request-id> (or --list)"))?;
+    // Show exactly what is being decided before the decision lands. Without
+    // this the human approves an opaque id — a blind approval.
+    let preview = store.status(id, now)?;
+    if matches!(preview.status, RequestStatus::Pending) {
+        println!("Request {id}");
+        println!("  sha256 : {}", preview.workflow_sha256);
+        println!("  created: {}", preview.created_at);
+        println!("  params : {}", preview.params);
+        if !preview.output_nodes.is_empty() {
+            println!("  outputs: {}", preview.output_nodes.join(", "));
+        }
+        println!("--- pinned workflow start ---");
+        println!("{}", preview.workflow_yaml.trim_end());
+        println!("--- pinned workflow end ---");
+        if deny {
+            println!("Decision: DENY");
+        } else {
+            println!("Decision: APPROVE (this authorizes exactly one execution)");
+        }
+    }
     let who = std::env::var("USER").unwrap_or_else(|_| "cli".to_string());
     let req = store.decide(id, !deny, &who, reason, now)?;
     match req.status {
@@ -596,6 +643,9 @@ mod tests {
             decided_at: Some(1001),
             decided_by: Some("tester".to_string()),
             decision_note: None,
+            // PID of the (dead) crashed process — the current test process is
+            // alive, so use an impossible PID: recovery must fold it back.
+            executing_pid: Some(u32::MAX - 17),
         };
         let file_map = serde_json::json!({ "apr_x": serde_json::to_value(&stuck).expect("json") });
         std::fs::write(&path, serde_json::to_string(&file_map).expect("json")).expect("write");
@@ -603,6 +653,32 @@ mod tests {
         // recovery: launchable exactly once
         assert!(store.begin_launch("apr_x", None, 1002).is_ok());
         assert!(store.begin_launch("apr_x", None, 1003).is_err());
+    }
+
+    #[test]
+    fn executing_state_with_live_owner_stays_executing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("approvals.json");
+        // Executing owned by THIS process: open() must not fold it back, or a
+        // second server could double-launch a genuinely running run.
+        let running = ApprovalRequest {
+            id: "apr_live".to_string(),
+            workflow_sha256: sha256_hex(MIN_YAML),
+            workflow_yaml: MIN_YAML.to_string(),
+            params: serde_json::json!({}),
+            output_nodes: vec![],
+            created_at: 1000,
+            status: RequestStatus::Executing,
+            decided_at: Some(1001),
+            decided_by: Some("tester".to_string()),
+            decision_note: None,
+            executing_pid: Some(std::process::id()),
+        };
+        let file_map =
+            serde_json::json!({ "apr_live": serde_json::to_value(&running).expect("json") });
+        std::fs::write(&path, serde_json::to_string(&file_map).expect("json")).expect("write");
+        let store = ApprovalStore::open(path);
+        assert!(store.begin_launch("apr_live", None, 1002).is_err());
     }
 
     #[test]

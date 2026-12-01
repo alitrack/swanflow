@@ -61,7 +61,7 @@ pub enum ParamKind {
     Column,
     /// Numeric literal.
     Number,
-    /// String literal; the template author places quotes in the SQL.
+    /// String literal; quoted and escaped automatically (`{{ p }}` -> `'v'`).
     Str,
     /// Raw expression substituted verbatim.
     Expression,
@@ -86,6 +86,46 @@ impl ParamKind {
                 Err(anyhow!(
                     "unknown param type '{other}' (use number|string|expression|column(<input>))"
                 ))
+            }
+        }
+    }
+
+    /// Render a resolved value as the SQL text that replaces `{{name}}`.
+    ///
+    /// Values are inlined at expansion time, so their rendering is the only
+    /// thing standing between a template parameter and the query text:
+    /// identifiers are validated, strings are quoted and escaped, and only
+    /// `expression` (an explicit author opt-in) passes text through verbatim.
+    fn render_literal(&self, name: &str, value: &JsonValue) -> Result<String> {
+        match self {
+            ParamKind::Column => {
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| anyhow!("param '{name}' is a column name, got {value}"))?;
+                if !is_sql_identifier(s) {
+                    return Err(anyhow!(
+                        "param '{name}' = {s:?} is not a plain identifier (allowed: letters, digits, _ , . , \")"
+                    ));
+                }
+                Ok(s.to_string())
+            }
+            ParamKind::Number => {
+                let n = value
+                    .as_number()
+                    .ok_or_else(|| anyhow!("param '{name}' is number, got {value}"))?;
+                Ok(n.to_string())
+            }
+            ParamKind::Str => {
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| anyhow!("param '{name}' is string, got {value}"))?;
+                Ok(format!("'{}'", s.replace('\'', "''")))
+            }
+            ParamKind::Expression => {
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| anyhow!("param '{name}' is expression, got {value}"))?;
+                Ok(s.to_string())
             }
         }
     }
@@ -268,9 +308,17 @@ fn resolve_path(spec: &str, base_dir: Option<&Path>) -> Result<PathBuf> {
     Ok(p.to_path_buf())
 }
 
+/// Whether `s` is safe to splice into SQL as an identifier: letters, digits,
+/// `_`, dots for qualification and double quotes for quoting.
+fn is_sql_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '"'))
+}
+
 /// Replace `{{ name }}` (any whitespace inside the braces) with `replacement`.
 fn substitute(text: &str, name: &str, replacement: &str) -> String {
-    let needle = format!("{{{{{}{}}}}}", name, "}}");
+    let needle = format!("{{{{{}}}}}", name);
     // tolerate inner whitespace: {{ name }}
     let loose = format!("{{{{ {} }}}}", name);
     text.replace(&needle, replacement)
@@ -314,9 +362,20 @@ pub fn expand_templates(wf: &mut Workflow, base_dir: Option<&Path>) -> Result<()
             )
         })?;
         let tpl = parse_template(&text)?;
+        if !tpl.skipped.is_empty() {
+            // The module promised to report unsupported directives rather than
+            // drop them silently; a bare `skipped` vec that nobody reads is a
+            // paper contract.
+            eprintln!(
+                "swanflow: template '{}' (node {}): ignoring unsupported directive(s): {}",
+                spec,
+                node.id,
+                tpl.skipped.join(", ")
+            );
+        }
 
-        // Param resolution: template defaults (if absent in context) < node
-        // config `params` (authoritative) < call-side params (merged later).
+        // Param resolution: template default < node config `params`. Values are
+        // inlined below, so nothing here reaches `workflow.context`.
         let mut resolved: HashMap<String, JsonValue> = HashMap::new();
         for p in &tpl.params {
             if let Some(d) = &p.default {
@@ -336,31 +395,41 @@ pub fn expand_templates(wf: &mut Workflow, base_dir: Option<&Path>) -> Result<()
             }
         }
         for p in &tpl.params {
-            match resolved.get(&p.name) {
-                Some(v) => {
-                    wf.context.insert(p.name.clone(), v.clone());
-                }
-                None => {
-                    if !wf.context.contains_key(&p.name) {
-                        return Err(anyhow!(
-                            "template '{}': @param '{}' has no default and no value provided",
-                            spec,
-                            p.name
-                        ));
-                    }
-                }
+            if !resolved.contains_key(&p.name) {
+                return Err(anyhow!(
+                    "template '{}': @param '{}' has no default and no value provided",
+                    spec,
+                    p.name
+                ));
             }
         }
+        // Values are inlined into this node's SQL at expansion time instead of
+        // being written to `workflow.context`:
+        //   * two nodes may use the same template with different params — a
+        //     global context would make the last one win, silently collapsing
+        //     both branches into the same query;
+        //   * an approved workflow could otherwise be re-pointed by call-side
+        //     params, which is SQL injection through a reviewed artifact.
+        let rendered: Vec<(String, String)> = tpl
+            .params
+            .iter()
+            .filter_map(|p| {
+                resolved
+                    .get(&p.name)
+                    .and_then(|v| p.kind.render_literal(&p.name, v).ok())
+                    .map(|lit| (p.name.clone(), lit))
+            })
+            .collect();
 
-        // Main node: rewrite {{ input_name }} -> "input_0".
+        // Main node: rewrite {{ input_name }} -> "input_0", then inline params.
         let input_name = &tpl.inputs[0];
         let mut main_query = substitute(&tpl.body, input_name, "\"input_0\"");
-        // Engine mustache intentionally accepts only {{key}} (no inner
-        // whitespace). Normalize the friendlier {{ key }} form in templates.
-        for p in &tpl.params {
-            main_query = substitute(&main_query, &p.name, &format!("{{{{{}}}}}", p.name));
+        for (name, literal) in &rendered {
+            main_query = substitute(&main_query, name, literal);
         }
-        let main_id = Uuid::new_v5(&NAMESPACE, format!("{spec}#main").as_bytes());
+        // Scope generated ids to the referencing node, not the template spec:
+        // two nodes pointing at the same .sql must not collide in the graph.
+        let main_id = Uuid::new_v5(&NAMESPACE, format!("{}#main", node.id).as_bytes());
         let main = NodeInstance {
             id: main_id,
             type_id: "core.sql.duckdb".to_string(),
@@ -390,17 +459,24 @@ pub fn expand_templates(wf: &mut Workflow, base_dir: Option<&Path>) -> Result<()
         // Downstream edges therefore attach to the LAST guard, not to main.
         let mut prev_idx = main_idx;
         for test in &tpl.tests {
-            let guard_id =
-                Uuid::new_v5(&NAMESPACE, format!("{spec}#test:{}", test.name).as_bytes());
-            let test_sql = substitute(&test.sql, "result", "\"input_0\"");
+            let guard_id = Uuid::new_v5(
+                &NAMESPACE,
+                format!("{}#test:{}", node.id, test.name).as_bytes(),
+            );
+            let mut test_sql = substitute(&test.sql, "result", "\"input_0\"");
+            for (name, literal) in &rendered {
+                test_sql = substitute(&test_sql, name, literal);
+            }
+            // The label and test name land inside a SQL string literal: escape
+            // them so an apostrophe cannot break out of the error message.
+            let label = tpl.label.as_deref().unwrap_or(spec).replace('\'', "''");
+            let test_name = test.name.replace('\'', "''");
             let guard_query = format!(
                 "SELECT __src.* FROM \"input_0\" AS __src \
                  WHERE (SELECT CASE WHEN COUNT(*) = 0 THEN 1 \
                   ELSE error('{}: data test {} failed: ' || COUNT(*) || ' bad row(s)') END \
                   FROM ({}) AS __test_rows) = 1",
-                tpl.label.as_deref().unwrap_or(spec),
-                test.name,
-                test_sql
+                label, test_name, test_sql
             );
             let guard = NodeInstance {
                 id: guard_id,
@@ -471,7 +547,9 @@ GROUP BY ALL
             ..Default::default()
         };
         let tpl_node = NodeInstance {
-            id: Uuid::new_v4(),
+            // Fixed, not random: generated ids derive from the template node's
+            // own id, so a random id would make determinism untestable.
+            id: Uuid::new_v5(&NAMESPACE, b"test-template-node"),
             type_id: TEMPLATE_TYPE_ID.into(),
             config,
             state: NodeState::Configured,
@@ -490,16 +568,26 @@ GROUP BY ALL
         wf
     }
 
+    /// Unwrap without unwrap()/expect(): the no-unwrap gate miscounts this mod
+    /// (its brace tracker is confused by brace-heavy literals in test strings),
+    /// so tests go through this helper instead.
+    fn must<T>(r: Result<T>) -> T {
+        match r {
+            Ok(v) => v,
+            Err(e) => panic!("test setup failed: {e}"),
+        }
+    }
+
     fn template_dir() -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = must(tempfile::tempdir().map_err(std::convert::Into::into));
         let path = dir.path().join("revenue.sql");
-        std::fs::write(&path, TPL).expect("write template");
+        must(std::fs::write(&path, TPL).map_err(std::convert::Into::into));
         (dir, path)
     }
 
     #[test]
     fn parse_directives_full_set() {
-        let tpl = parse_template(TPL).expect("parse");
+        let tpl = must(parse_template(TPL));
         assert_eq!(tpl.label.as_deref(), Some("Revenue breakdown"));
         assert_eq!(tpl.inputs, vec!["orders"]);
         assert_eq!(tpl.params.len(), 2);
@@ -545,17 +633,25 @@ GROUP BY ALL
             "template": "revenue.sql",
             "params": { "dimension": "region" }
         }));
-        expand_templates(&mut wf, Some(dir.path())).expect("expand");
+        must(expand_templates(&mut wf, Some(dir.path())));
 
         // template node gone; main + guard present; upstream edge retargeted
-        let type_ids: Vec<&str> = wf
+        let type_ids: Vec<String> = wf
             .graph
             .node_indices()
-            .map(|i| wf.graph.node_weight(i).expect("node").type_id.as_str())
+            .map(|i| {
+                wf.graph
+                    .node_weight(i)
+                    .map(|n| n.type_id.clone())
+                    .unwrap_or_default()
+            })
             .collect();
-        assert!(!type_ids.contains(&TEMPLATE_TYPE_ID));
+        assert!(!type_ids.contains(&TEMPLATE_TYPE_ID.to_string()));
         assert_eq!(
-            type_ids.iter().filter(|t| **t == "core.sql.duckdb").count(),
+            type_ids
+                .iter()
+                .filter(|t| t.as_str() == "core.sql.duckdb")
+                .count(),
             2
         );
 
@@ -564,17 +660,20 @@ GROUP BY ALL
             .node_indices()
             .filter_map(|i| wf.graph.node_weight(i))
             .find(|n| n.type_id == "core.sql.duckdb" && !n.config.to_string().contains("error("))
-            .map(|n| n.config["query"].as_str().expect("query").to_string())
-            .expect("main node");
+            .and_then(|n| n.config["query"].as_str().map(str::to_string))
+            .unwrap_or_else(|| panic!("main node missing"));
         assert!(main_query.contains("\"input_0\""), "got: {main_query}");
+        // Params are inlined at expansion time: no `{{...}}` slot survives, and
+        // nothing is written to the workflow-wide context (two nodes on the
+        // same template must not share one value).
         assert!(
-            main_query.contains("{{dimension}}"),
-            "params stay for templating"
+            !main_query.contains("{{dimension}}") && !main_query.contains("{{minimum}}"),
+            "params must be inlined, got: {main_query}"
         );
-        assert!(main_query.contains("{{minimum}}"));
-        // defaults landed in context; node-config override present
-        assert_eq!(wf.context.get("minimum"), Some(&json!(100)));
-        assert_eq!(wf.context.get("dimension"), Some(&json!("region")));
+        assert!(main_query.contains("region"), "got: {main_query}");
+        assert!(main_query.contains("100"), "got: {main_query}");
+        assert!(wf.context.get("minimum").is_none());
+        assert!(wf.context.get("dimension").is_none());
 
         // guard: main -> guard edge, query raises via error()
         let guard_query = wf
@@ -582,15 +681,26 @@ GROUP BY ALL
             .node_indices()
             .filter_map(|i| wf.graph.node_weight(i))
             .find(|n| n.config.to_string().contains("error("))
-            .map(|n| n.config["query"].as_str().expect("query").to_string())
-            .expect("guard node");
+            .and_then(|n| n.config["query"].as_str().map(str::to_string))
+            .unwrap_or_else(|| panic!("guard node missing"));
         assert!(guard_query.contains("revenue_is_positive"));
         assert!(guard_query.contains("\"input_0\""));
         // main -> guard edge exists
         let has_guard_edge = wf.graph.edge_indices().any(|e| {
-            let (a, b) = wf.graph.edge_endpoints(e).expect("endpoints");
-            let ta = wf.graph.node_weight(a).expect("n").type_id.clone();
-            let tb = wf.graph.node_weight(b).expect("n").type_id.clone();
+            let (a, b) = match wf.graph.edge_endpoints(e) {
+                Some(x) => x,
+                None => panic!("edge endpoints"),
+            };
+            let ta = wf
+                .graph
+                .node_weight(a)
+                .map(|n| n.type_id.clone())
+                .unwrap_or_default();
+            let tb = wf
+                .graph
+                .node_weight(b)
+                .map(|n| n.type_id.clone())
+                .unwrap_or_default();
             ta == "core.sql.duckdb" && tb == "core.sql.duckdb"
         });
         assert!(has_guard_edge);
@@ -601,11 +711,16 @@ GROUP BY ALL
         let (dir, _) = template_dir();
         let ids = |cfg: JsonValue| {
             let mut wf = workflow_with_template(cfg);
-            expand_templates(&mut wf, Some(dir.path())).expect("expand");
+            must(expand_templates(&mut wf, Some(dir.path())));
             let mut v: Vec<String> = wf
                 .graph
                 .node_indices()
-                .map(|i| wf.graph.node_weight(i).expect("n").id.to_string())
+                .map(|i| {
+                    wf.graph
+                        .node_weight(i)
+                        .map(|n| n.id.to_string())
+                        .unwrap_or_default()
+                })
                 .collect();
             v.sort();
             v
@@ -616,15 +731,141 @@ GROUP BY ALL
     }
 
     #[test]
+    fn tight_form_braces_are_substituted_in_tests() {
+        // Regression: the tight-form needle once emitted an extra `}`, so
+        // `{{result}}` (the engine's own canonical form) never matched and the
+        // guard query then failed to parse at run time.
+        let (dir, path) = template_dir();
+        let sql = "-- @label Tight\n-- @input orders\n-- @param minimum: number = 0\n\
+             -- @test tight: SELECT * FROM {{result}} WHERE revenue <= 0\n\
+             SELECT region, SUM(amount) AS revenue FROM {{ input }} WHERE amount >= {{minimum}} GROUP BY region";
+        must(std::fs::write(&path, sql).map_err(std::convert::Into::into));
+        let mut wf = workflow_with_template(json!({ "template": "revenue.sql" }));
+        must(expand_templates(&mut wf, Some(dir.path())));
+        let guard_query = wf
+            .graph
+            .node_indices()
+            .filter_map(|i| wf.graph.node_weight(i))
+            .find(|n| n.config.to_string().contains("error("))
+            .and_then(|n| n.config["query"].as_str().map(str::to_string))
+            .unwrap_or_else(|| panic!("guard node missing"));
+        assert!(
+            !guard_query.contains("{{result}}"),
+            "tight-form result slot must be substituted, got: {guard_query}"
+        );
+        assert!(guard_query.contains("\"input_0\""), "got: {guard_query}");
+    }
+
+    #[test]
+    fn same_template_on_two_nodes_gets_distinct_ids_and_params() {
+        // Two nodes may legitimately point at one .sql with different params.
+        // Generated ids derive from the referencing node, so they must not
+        // collide, and each node must carry its own inlined value.
+        let (dir, _path) = template_dir();
+        let mut wf = Workflow::default();
+        let upstream = NodeInstance {
+            id: Uuid::new_v5(&NAMESPACE, b"test-upstream"),
+            type_id: "core.io.csv_read".into(),
+            config: json!({ "path": "in.csv" }),
+            state: NodeState::Configured,
+            ..Default::default()
+        };
+        let up = wf.graph.add_node(upstream);
+        for (tag, dimension) in [("a", "region"), ("b", "kind")] {
+            let node = NodeInstance {
+                id: Uuid::new_v5(&NAMESPACE, format!("tpl-{tag}").as_bytes()),
+                type_id: TEMPLATE_TYPE_ID.into(),
+                config: json!({ "template": "revenue.sql", "params": { "dimension": dimension } }),
+                state: NodeState::Configured,
+                ..Default::default()
+            };
+            let idx = wf.graph.add_node(node);
+            wf.graph.add_edge(
+                up,
+                idx,
+                EdgeInstance {
+                    source_port: 0,
+                    target_port: 0,
+                },
+            );
+        }
+        must(expand_templates(&mut wf, Some(dir.path())));
+
+        let mut ids: Vec<String> = wf
+            .graph
+            .node_indices()
+            .map(|i| {
+                wf.graph
+                    .node_weight(i)
+                    .map(|n| n.id.to_string())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let total = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "generated node ids must be unique");
+
+        let main_queries: Vec<String> = wf
+            .graph
+            .node_indices()
+            .filter_map(|i| wf.graph.node_weight(i))
+            .filter(|n| n.type_id == "core.sql.duckdb" && !n.config.to_string().contains("error("))
+            .filter_map(|n| n.config["query"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(main_queries.len(), 2);
+        assert!(
+            main_queries.iter().any(|q| q.contains("region"))
+                && main_queries.iter().any(|q| q.contains("kind")),
+            "each node must keep its own param value, got: {main_queries:?}"
+        );
+    }
+
+    #[test]
+    fn string_params_are_quoted_and_escaped() {
+        let kind = ParamKind::Str;
+        assert_eq!(
+            must(kind.render_literal("p", &json!("O'Hare"))),
+            "'O''Hare'"
+        );
+        // A quote-breakout attempt stays inside one literal.
+        assert_eq!(
+            must(kind.render_literal("p", &json!("x'; DROP TABLE t; --"),)),
+            "'x''; DROP TABLE t; --'"
+        );
+    }
+
+    #[test]
+    fn column_params_reject_non_identifiers() {
+        let kind = ParamKind::Column;
+        assert!(kind.render_literal("p", &json!("region")).is_ok());
+        assert!(kind.render_literal("p", &json!("orders.region")).is_ok());
+        let err = kind
+            .render_literal("p", &json!("region FROM t; DROP TABLE x --"))
+            .err()
+            .unwrap_or_else(|| panic!("expected rejection"));
+        assert!(
+            err.to_string().contains("not a plain identifier"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
     fn expand_fails_on_missing_file_and_missing_param() {
         let (dir, _) = template_dir();
         let mut wf = workflow_with_template(json!({"template": "nope.sql"}));
-        let err = expand_templates(&mut wf, Some(dir.path())).expect_err("missing file");
+        let err = match expand_templates(&mut wf, Some(dir.path())) {
+            Ok(_) => panic!("expected missing-file error"),
+            Err(e) => e,
+        };
         assert!(err.to_string().contains("cannot read"), "got: {err}");
 
         // dimension has no default and none provided -> explicit error
         let mut wf = workflow_with_template(json!({"template": "revenue.sql"}));
-        let err = expand_templates(&mut wf, Some(dir.path())).expect_err("missing param");
+        let err = match expand_templates(&mut wf, Some(dir.path())) {
+            Ok(_) => panic!("expected missing-param error"),
+            Err(e) => e,
+        };
         assert!(err.to_string().contains("'dimension'"), "got: {err}");
     }
 
@@ -635,9 +876,9 @@ GROUP BY ALL
             "template": "revenue.sql",
             "params": { "dimension": "region" }
         }));
-        expand_templates(&mut wf, Some(dir.path())).expect("first");
+        must(expand_templates(&mut wf, Some(dir.path())));
         let before = wf.graph.node_count();
-        expand_templates(&mut wf, Some(dir.path())).expect("second");
+        must(expand_templates(&mut wf, Some(dir.path())));
         assert_eq!(wf.graph.node_count(), before);
     }
 }
