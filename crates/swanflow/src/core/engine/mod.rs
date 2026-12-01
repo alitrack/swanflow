@@ -3,6 +3,7 @@ pub mod automation;
 pub mod backend;
 pub mod cache;
 pub mod checkpoint;
+#[cfg(unix)]
 pub mod daemon;
 pub mod datafusion_backend;
 pub mod duckdb_backend;

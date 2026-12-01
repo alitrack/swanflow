@@ -11,7 +11,15 @@ use crate::error::KnimeResult;
 use crate::types::KnwfArchive;
 
 /// Extract the KNIME factory class name from node metadata + settings JSON.
-fn extract_factory(node_type: Option<&str>, settings: &serde_json::Value) -> String {
+///
+/// `pub` so the `knime scan` CLI can report *real* factory coverage. KNIME 5
+/// stores the node's generic type (`NativeNode`) in the `<node_type>` XML tag
+/// and the actual factory FQN (`org.knime.<pkg>.<factory>`) in the node's
+/// `settings.xml` under `model.factory`. Reading `node_type` directly (the old
+/// scan behaviour) therefore reported "NativeNode" for nearly every node and
+/// produced meaningless coverage numbers; the import/`run` path already used
+/// this function, so scan now agrees with what actually gets executed.
+pub fn extract_factory(node_type: Option<&str>, settings: &serde_json::Value) -> String {
     // Try node_type first (may be the factory if set by parser)
     if let Some(nt) = node_type {
         if nt != "NativeNode" && nt != "SubNode" && nt != "MetaNode" {
@@ -255,10 +263,18 @@ impl KnimeNodeMapper {
         );
 
         // ─── IO (v3 / alternative factories) ───
+        // KNIME Table Creator: the table is data, not a file — materialize
+        // the literal cells via core.flow.literal_table (typed from the
+        // cell_class metadata in settings.xml).
         def!(
             "org.knime.base.node.io.tablecreator.TableCreator2NodeFactory",
-            "core.io.csv_read",
-            |_| json!({})
+            "core.flow.literal_table",
+            |s| Self::build_table_creator_columns(s).unwrap_or_else(|e| {
+                serde_json::json!({
+                    "columns": [],
+                    "error": format!("Table Creator: {}", e)
+                })
+            })
         );
         def!(
             "org.knime.ext.poi3.node.io.filehandling.excel.reader.ExcelTableReaderNodeFactory",
@@ -6042,12 +6058,21 @@ impl KnimeNodeMapper {
                     (def.config_fn)(&knime_node.settings),
                 )
             } else {
-                tracing::warn!(
-                    "Unknown KNIME node type: {} (id={}), treating as pass-through",
-                    factory,
-                    knime_node.id
-                );
-                ("pass_through".to_string(), json!({}))
+                // Fail-closed: an unmapped factory must produce a real,
+                // registered node type with a human-readable reason, not an
+                // invented `pass_through` type that the engine has no
+                // implementation for (that surfaced as "missing node
+                // implementation for 'pass_through'" at execution time).
+                let resolved = self.resolve_node(knime_node.node_type.as_deref(), &knime_node.settings);
+                let (t, cfg) = resolved;
+                if t == "core.util.unknown" {
+                    tracing::warn!(
+                        "Unknown KNIME node type: {} (id={}), mapped to placeholder with Python-UDF hint",
+                        factory,
+                        knime_node.id
+                    );
+                }
+                (t, cfg)
             };
 
             let mut instance = NodeInstance {
@@ -6282,6 +6307,22 @@ impl KnimeNodeMapper {
             .collect()
     }
 
+    /// The swanflow_type a `factory` maps to, or `None` when the factory has
+    /// no dedicated mapping (import would fall back to `core.util.unknown` +
+    /// a Python-UDF hint). Used by `knime scan` to split the factory census
+    /// into mapped vs. missing so the "write a duckdb extension" decision is
+    /// made against the real gap, not the generic placeholder.
+    pub fn swanflow_type_of(&self, factory: &str) -> Option<&str> {
+        self.type_map.get(factory).map(|d| d.swanflow_type.as_str())
+    }
+
+    /// Public wrapper over [`compat_level`] so the `scan` CLI can report a
+    /// Full / Emulated / Degraded / Unsupported verdict for a resolved
+    /// swanflow_type without re-implementing the table.
+    pub fn compat_for_type(&self, swanflow_type: &str) -> &'static str {
+        Self::compat_level(swanflow_type)
+    }
+
     fn categorize(factory: &str) -> &'static str {
         if factory.contains(".io.")
             || factory.contains(".filehandling.")
@@ -6348,6 +6389,182 @@ impl KnimeNodeMapper {
             _ => "Full",
         }
     }
+
+    /// KNIME Table Creator: the whole table is stored as literals in
+    /// `settings.xml` under `model`:
+    ///   * `values`         — flat, row-major list of every cell
+    ///   * `rowIndices[i]`  — which row cell `i` belongs to
+    ///   * `columnIndices[i]`— which column cell `i` belongs to
+    ///   * `columnProperties[c]` — per-column metadata (ColumnName,
+    ///     ColumnClass.cell_class)
+    /// The parser flattens each `<entry>` into its `<config>` map (and now
+    /// types it by the `type` attribute, so the index maps are JSON numbers),
+    /// yielding `values` as a JSON object of slot→cell and the two index
+    /// maps as slot→number objects.
+    ///
+    /// We rebuild a 2-D grid and emit the `core.flow.literal_table` config:
+    /// one entry per column with an ordered `values` array (cells typed via
+    /// the column's `cell_class`).
+    fn build_table_creator_columns(
+        settings: &serde_json::Value,
+    ) -> KnimeResult<serde_json::Value> {
+        use crate::error::KnimeError;
+        let model = settings
+            .get("model")
+            .ok_or_else(|| KnimeError::Unsupported("Table Creator: no 'model' config".into()))?;
+        let values_cfg = model
+            .get("values")
+            .ok_or_else(|| KnimeError::Unsupported("Table Creator: no 'model.values'".into()))?;
+        let props_cfg = model
+            .get("columnProperties")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| KnimeError::Unsupported("Table Creator: no 'model.columnProperties'".into()))?;
+
+        /// slot → JSON value, dropping the `array-size` meta entry.
+        fn slots(cfg: &serde_json::Value) -> std::collections::BTreeMap<usize, serde_json::Value> {
+            cfg.as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter(|(k, _)| *k != "array-size")
+                        .filter_map(|(k, v)| k.parse::<usize>().ok().map(|i| (i, v.clone())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        let values = slots(values_cfg);
+        let row_idx: Vec<usize> =
+            slots(model.get("rowIndices").unwrap_or(&serde_json::Value::Null))
+                .iter()
+                .filter_map(|(_, v)| v.as_i64().map(|n| n as usize))
+                .collect();
+        let col_idx: Vec<usize> =
+            slots(model.get("columnIndices").unwrap_or(&serde_json::Value::Null))
+                .iter()
+                .filter_map(|(_, v)| v.as_i64().map(|n| n as usize))
+                .collect();
+
+        let num_cols = props_cfg
+            .iter()
+            .filter(|(k, _)| *k != "array-size")
+            .count()
+            .max(*col_idx.iter().max().unwrap_or(&0) + 1);
+
+        // grid[col][row] = raw cell value
+        let mut grid: Vec<Vec<serde_json::Value>> = vec![vec![]; num_cols];
+        let n = values.len();
+        for i in 0..n {
+            let cell = values.get(&i).cloned().unwrap_or(serde_json::Value::Null);
+            let r = row_idx.get(i).copied().unwrap_or(0);
+            let c = col_idx.get(i).copied().unwrap_or(0);
+            while grid[c].len() <= r {
+                grid[c].push(serde_json::Value::Null);
+            }
+            grid[c][r] = cell;
+        }
+
+        let mut columns: Vec<serde_json::Value> = Vec::with_capacity(num_cols);
+        for c in 0..num_cols {
+            let prop = props_cfg
+                .get(&c.to_string())
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| {
+                    KnimeError::Unsupported(format!(
+                        "Table Creator: columnProperties entry {c} missing"
+                    ))
+                })?;
+            let name = prop
+                .get("ColumnName")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&format!("column_{c}"))
+                .to_string();
+            let cell_class = prop
+                .get("ColumnClass")
+                .and_then(|v| v.get("cell_class"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            let typed: Vec<serde_json::Value> = grid[c]
+                .iter()
+                .map(|v| Self::typize_cell_value(v, cell_class))
+                .collect();
+            columns.push(serde_json::json!({
+                "name": name,
+                "values": typed,
+            }));
+        }
+        Ok(serde_json::json!({ "columns": columns }))
+    }
+
+
+    /// KNIME stores cells in `settings.xml` as strings, but the parser now
+    /// types entries by their `type` attribute — so a numeric cell may arrive
+    /// as a JSON number or a string depending on the source. The `cell_class`
+    /// metadata (`org.knime.core.data.def.*Cell`) is the source of truth for the
+    /// intended type; we honor it, with a numeric/bool parse fallback when the
+    /// class is absent.
+    /// KNIME cell typing: the `cell_class` metadata (org.knime.core.data.def.*Cell)
+    /// is authoritative for the column's type; the parser may have already typed
+    /// the value by the entry's `type` attribute, so we convert in whichever
+    /// direction the declared class requires. Fallback (no cell_class): parse a
+    /// numeric-looking string, else keep it a string.
+    fn typize_cell_value(v: &serde_json::Value, cell_class: &str) -> serde_json::Value {
+        use serde_json::Value;
+        if v.is_null() {
+            return Value::Null;
+        }
+        let is_num = cell_class.contains("IntegerCell") || cell_class.contains("DoubleCell")
+            || cell_class.contains("LongCell") || cell_class.contains("RealCell");
+        let is_bool = cell_class.contains("BooleanCell");
+        let is_string = cell_class.contains("StringCell");
+
+        // Declared StringCell: a value the parser typed as number/bool is
+        // still a string (e.g. "42" in a text column) — convert back.
+        if is_string {
+            return match v {
+                Value::Number(n) => Value::String(n.to_string()),
+                Value::Bool(b) => Value::String(b.to_string()),
+                other => other.clone(),
+            };
+        }
+        if is_bool {
+            return match v {
+                Value::Bool(b) => Value::Bool(*b),
+                Value::Number(n) => Value::Bool(n.as_i64().unwrap_or(0) != 0),
+                Value::String(s) => match s.trim() {
+                    "true" | "True" | "1" => Value::Bool(true),
+                    "false" | "False" | "0" => Value::Bool(false),
+                    other => Value::String(other.to_string()),
+                },
+                other => other.clone(),
+            };
+        }
+        if is_num {
+            return match v {
+                Value::Number(n) => Value::Number(n.clone()),
+                Value::String(s) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        Value::Null
+                    } else if let Ok(i) = t.parse::<i64>() {
+                        Value::from(i)
+                    } else if let Ok(f) = t.parse::<f64>() {
+                        if f.is_finite() {
+                            Value::from(f)
+                        } else {
+                            Value::String(s.to_string())
+                        }
+                    } else {
+                        Value::String(s.to_string())
+                    }
+                }
+                other => other.clone(),
+            };
+        }
+        // No declared class: trust the parser's type, else keep the string.
+        v.clone()
+    }
+
+
 }
 
 impl Default for KnimeNodeMapper {
@@ -6560,5 +6777,81 @@ mod tests {
         assert_eq!(sq_escape("no quotes"), "no quotes");
         assert_eq!(sq_lit("O'Brien"), "'O''Brien'");
         assert_eq!(sq_lit(""), "''");
+    }
+    /// 2026-12-01 (#2026120101): KNIME Table Creator (the table is DATA, not
+    /// a file) must map to core.flow.literal_table with per-column typed
+    /// values rebuilt from the flat `values`/`rowIndices`/`columnIndices`
+    /// arrays. Before this fix it mapped to core.io.csv_read with an empty
+    /// config, which failed validation on every real workflow.
+    #[test]
+    fn table_creator_maps_to_literal_table_with_typed_values() {
+        let m = KnimeNodeMapper::new();
+        let def = m
+            .type_map
+            .get("org.knime.base.node.io.tablecreator.TableCreator2NodeFactory")
+            .unwrap_or_else(|| panic!("Table Creator factory not registered"));
+        assert_eq!(def.swanflow_type, "core.flow.literal_table");
+
+        let settings = json!({
+            "model": {
+                "values": {
+                    "array-size": 3,
+                    "0": "what is life?",
+                    "1": "what is love?",
+                    "2": "42"
+                },
+                "rowIndices": { "array-size": 3, "0": 0, "1": 1, "2": 2 },
+                "columnIndices": { "array-size": 3, "0": 0, "1": 0, "2": 0 },
+                "columnProperties": {
+                    "0": {
+                        "ColumnName": "Prompts",
+                        "ColumnClass": {
+                            "cell_class": "org.knime.core.data.def.StringCell",
+                            "is_null": false
+                        }
+                    }
+                }
+            }
+        });
+        let cfg = (def.config_fn)(&settings);
+        let cols = cfg.get("columns").and_then(|v| v.as_array()).unwrap_or_else(|| {
+            panic!("Table Creator config must have columns: {cfg}")
+        });
+        assert_eq!(cols.len(), 1, "single column");
+        assert_eq!(cols[0]["name"], "Prompts");
+        let vals = cols[0]["values"].as_array().unwrap();
+        assert_eq!(vals.len(), 3);
+        // Strings stay strings; the numeric-looking "42" is a StringCell,
+        // so it stays a string too (cell_class wins over parse fallback).
+        assert_eq!(vals[0], "what is life?");
+        assert_eq!(vals[1], "what is love?");
+        assert_eq!(vals[2], "42");
+    }
+
+    /// Typed entry values: a numeric cell class yields JSON numbers.
+    #[test]
+    fn table_creator_numeric_cells_are_typed() {
+        let m = KnimeNodeMapper::new();
+        let def = m
+            .type_map
+            .get("org.knime.base.node.io.tablecreator.TableCreator2NodeFactory")
+            .unwrap();
+        let settings = json!({
+            "model": {
+                "values": { "array-size": 2, "0": "10", "1": "20.5" },
+                "rowIndices": { "array-size": 2, "0": 0, "1": 1 },
+                "columnIndices": { "array-size": 2, "0": 0, "1": 0 },
+                "columnProperties": {
+                    "0": {
+                        "ColumnName": "scores",
+                        "ColumnClass": { "cell_class": "org.knime.core.data.def.DoubleCell" }
+                    }
+                }
+            }
+        });
+        let cfg = (def.config_fn)(&settings);
+        let vals = &cfg["columns"][0]["values"];
+        assert_eq!(vals[0], 10);
+        assert_eq!(vals[1], 20.5);
     }
 }

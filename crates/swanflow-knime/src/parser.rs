@@ -339,11 +339,47 @@ impl KnwfParser {
         Ok((nodes, edges))
     }
 
+    /// Convert a `<entry>` value attribute to its typed JSON value, based
+    /// on the entry's `type` attribute (KNIME XMLConfig: xstring, xint,
+    /// xlong, xboolean, xdouble, xfloat, ...).
+    ///
+    /// Faithful typing matters: several KNIME settings objects are keyed by
+    /// slot index (`<entry key="0" .../>`) while other sibling objects
+    /// legitimately store the string `"0"` — only the `type` attribute
+    /// tells them apart (e.g. Table Creator's `model.values` vs
+    /// `model.columnIndices`).
+    fn entry_value(ty: Option<&str>, value: &str) -> serde_json::Value {
+        match ty {
+            Some("xint") | Some("xlong") | Some("xshort") => {
+                value
+                    .trim()
+                    .parse::<i64>()
+                    .map(serde_json::Value::from)
+                    .unwrap_or_else(|_| value.to_owned().into())
+            }
+            Some("xdouble") | Some("xfloat") => {
+                value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(serde_json::Value::from)
+                    .unwrap_or_else(|| value.to_owned().into())
+            }
+            Some("xboolean") => match value.trim() {
+                "true" | "True" => serde_json::Value::Bool(true),
+                "false" | "False" => serde_json::Value::Bool(false),
+                other => other.to_owned().into(),
+            },
+            _ => value.to_owned().into(),
+        }
+    }
+
     /// Parse KNIME settings.xml into nested JSON.
     ///
     /// Uses a stack-based approach to capture nested `<config>` elements
-    /// and their `<entry key="X" value="Y"/>` children. The result preserves
-    /// the full config hierarchy.
+    /// and their `<entry key="X" value="Y" type="T"/>` children. The result
+    /// preserves the full config hierarchy, with entries typed by their
+    /// `type` attribute (see [`Self::entry_value`]).
     fn parse_settings_xml(xml: &str) -> KnimeResult<serde_json::Value> {
         if xml.is_empty() {
             return Ok(serde_json::Value::Null);
@@ -368,8 +404,9 @@ impl KnwfParser {
                     } else if tag == "entry" {
                         if let Some(k) = get_attr(&attrs, "key") {
                             if let Some(v) = get_attr(&attrs, "value") {
+                                let ty = get_attr(&attrs, "type");
                                 if let Some((_, current)) = stack.last_mut() {
-                                    current.insert(k, serde_json::Value::String(v));
+                                    current.insert(k, Self::entry_value(ty.as_deref(), &v));
                                 }
                             }
                         }
@@ -382,8 +419,9 @@ impl KnwfParser {
                     if tag == "entry" {
                         if let Some(k) = get_attr(&attrs, "key") {
                             if let Some(v) = get_attr(&attrs, "value") {
+                                let ty = get_attr(&attrs, "type");
                                 if let Some((_, current)) = stack.last_mut() {
-                                    current.insert(k, serde_json::Value::String(v));
+                                    current.insert(k, Self::entry_value(ty.as_deref(), &v));
                                 }
                             }
                         }

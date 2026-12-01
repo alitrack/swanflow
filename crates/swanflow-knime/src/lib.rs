@@ -26,6 +26,7 @@ pub mod shaper;
 pub mod types;
 
 pub use error::{KnimeError, KnimeResult};
+pub use mapper::extract_factory;
 pub use mapper::KnimeNodeMapper;
 pub use mapper::KnimeNodeMapper as Mapper;
 pub use mapper::MappingEntry;

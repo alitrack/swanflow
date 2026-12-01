@@ -697,6 +697,139 @@ impl NodeBehavior for VariableCreatorNode {
     }
 }
 
+/// Materialize a literal table straight from its cell values.
+///
+/// The runtime counterpart of KNIME's *Table Creator* (and any "data
+/// literal" source node): no input ports, the entire table is defined in
+/// the node config. `propose_plan` renders a `SELECT <literal>, ... UNION
+/// ALL ...` chain, which both the DataFusion and DuckDB backends execute
+/// natively — no Arrow codegen, no SQL-fragment fragility, and a single
+/// code path for the whole type system (strings, numbers, booleans, NULL).
+///
+/// KNIME's Table Creator stores every cell as a string in `settings.xml`;
+/// the mapper (`swanflow-knime`) decides per-column types from the
+/// `ColumnClass.cell_class` metadata and hands typed JSON values here, so
+/// the node itself stays type-agnostic.
+pub struct LiteralTableNode;
+
+#[async_trait]
+impl NodeBehavior for LiteralTableNode {
+    fn spec(&self) -> NodeSpec {
+        NodeSpec {
+            type_id: "core.flow.literal_table".to_string(),
+            display_name: "Literal Table".to_string(),
+            description: "Source node: materialize a table from literal values in config (KNIME Table Creator)."
+                .to_string(),
+            input_ports: vec![],
+            output_ports: vec![PortSpec {
+                id: 0,
+                name: "output".into(),
+                description: "Literal table".into(),
+            }],
+            config_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "columns": {
+                        "type": "array",
+                        "description": "One entry per column: {name, values:[...]}",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "values": { "type": "array" }
+                            },
+                            "required": ["name"]
+                        }
+                    }
+                },
+                "required": ["columns"]
+            }),
+        }
+    }
+
+    fn validate(&self, config: &JsonValue) -> Result<()> {
+        let columns = config
+            .get("columns")
+            .and_then(|c| c.as_array())
+            .ok_or_else(|| anyhow!("LiteralTableNode requires a 'columns' array"))?;
+        if columns.is_empty() {
+            anyhow::bail!("LiteralTableNode requires at least one column");
+        }
+        for col in columns {
+            let name = col.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            if name.is_empty() {
+                anyhow::bail!("LiteralTableNode column must have a non-empty 'name'");
+            }
+        }
+        Ok(())
+    }
+
+    fn capability(&self) -> NodeCapability {
+        NodeCapability::ReadOnly
+    }
+
+    async fn propose_plan(
+        &self,
+        _inputs: Vec<LogicalPlan>,
+        config: &JsonValue,
+    ) -> Result<Vec<LogicalPlan>> {
+        let columns = config
+            .get("columns")
+            .and_then(|c| c.as_array())
+            .ok_or_else(|| anyhow!("LiteralTableNode requires a 'columns' array"))?;
+        // Every column must carry the same row count (KNIME tables are
+        // rectangular); pad shorter ones with NULL.
+        let rows = columns
+            .iter()
+            .map(|c| c.get("values").and_then(|v| v.as_array()).map_or(0, |v| v.len()))
+            .max()
+            .unwrap_or(0);
+
+        let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let lit = |v: &JsonValue| match v {
+            JsonValue::Null => "NULL".to_string(),
+            JsonValue::Bool(b) => b.to_string(),
+            JsonValue::Number(n) => n.to_string(),
+            JsonValue::String(s) => {
+                // Standard SQL string literal: only single quotes need
+                // doubling; backslashes are ordinary characters (both
+                // DataFusion and DuckDB default to standard_strings).
+                format!("'{}'", s.replace('\'', "''"))
+            }
+            _ => "NULL".to_string(),
+        };
+
+        // One SELECT per row; a 0-row table is a valid (empty) table.
+        let mut selects: Vec<String> = Vec::with_capacity(rows.max(1));
+        for r in 0..rows.max(1) {
+            let mut parts: Vec<String> = Vec::with_capacity(columns.len());
+            for col in columns {
+                let name = col
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .ok_or_else(|| anyhow!("LiteralTableNode column missing 'name'"))?;
+                let value = col
+                    .get("values")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.get(r))
+                    .cloned()
+                    .unwrap_or(JsonValue::Null);
+                parts.push(format!("{} AS {}", lit(&value), q(name)));
+            }
+            let mut sel = format!("SELECT {}", parts.join(", "));
+            if rows == 0 {
+                sel.push_str(" WHERE 1 = 0"); // empty-but-typed table
+            }
+            selects.push(sel);
+        }
+        let sql = selects.join(" UNION ALL ");
+
+        let ctx = SessionContext::new();
+        let df = ctx.sql(&sql).await?;
+        Ok(vec![df.into_optimized_plan()?])
+    }
+}
+
 pub struct TableToVariableNode;
 
 #[async_trait]

@@ -9,6 +9,10 @@ use swanflow::mcp::server::McpServer;
 use swanflow::nodes::registry::NodeRegistry;
 use swanflow::nodes::{NodeEvent, NodeState};
 use swanflow_knime::KnwfParser;
+// Unix-socket daemon client only — the tokio `net/unix` types (and these
+// stream traits used on them) do not exist on Windows, so the import is
+// gated with the daemon subsystem it feeds (FL-15).
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 #[derive(Parser)]
@@ -17,6 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 struct Cli {
     /// Remote host for daemon commands (SSH target, e.g. sa@10.10.10.131)
     #[arg(short = 'r', long, global = true)]
+#[cfg(unix)]
     remote: Option<String>,
 
     #[command(subcommand)]
@@ -89,6 +94,7 @@ enum Commands {
     },
 
     /// Daemon mode — start a persistent workflow server (Herdr-inspired)
+#[cfg(unix)]
     Daemon {
         #[command(subcommand)]
         command: DaemonCommands,
@@ -394,6 +400,7 @@ enum PluginCommands {
 }
 
 #[derive(Subcommand)]
+#[cfg(unix)]
 enum DaemonCommands {
     /// Start the SwanFlow daemon (background workflow server)
     Start {
@@ -2035,25 +2042,181 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             KnimeCommands::Scan { inputs } => {
+                use swanflow_knime::{extract_factory, KnimeNodeMapper};
+                let mapper = KnimeNodeMapper::new();
+
+                // Collect every workflow file: each input may be a single
+                // .knwf/.knar or a directory (recursed). The old scan only
+                // parsed inputs directly and read the generic `<node_type>`
+                // tag, which for KNIME 5 is almost always "NativeNode" — so it
+                // reported a meaningless census. We now read the real factory
+                // FQN (settings `model.factory`) and mark each against the
+                // mapper so the output is a real coverage report.
+                let mut files: Vec<PathBuf> = Vec::new();
+                for input in &inputs {
+                    let metadata = std::fs::metadata(input);
+                    let is_dir = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                    if is_dir {
+                        let mut stack = vec![input.clone()];
+                        while let Some(dir) = stack.pop() {
+                            let rd = match std::fs::read_dir(&dir) {
+                                Ok(rd) => rd,
+                                Err(_) => continue,
+                            };
+                            for ent in rd.flatten() {
+                                let p = ent.path();
+                                if p.is_dir() {
+                                    stack.push(p);
+                                } else if p.extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| e == "knwf" || e == "knar")
+                                    .unwrap_or(false)
+                                {
+                                    files.push(p);
+                                }
+                            }
+                        }
+                    } else {
+                        files.push(input.clone());
+                    }
+                }
+
                 println!(
-                    "🔍 Scanning {} workflow(s) for factory types...",
-                    inputs.len()
+                    "🔍 Scanning {} workflow file(s) for factory types...",
+                    files.len()
                 );
-                let mut all_factories: std::collections::HashMap<String, usize> =
+
+                // factory -> (total, mapped, emulated, degraded, unsupported)
+                #[derive(Default)]
+                struct Tally {
+                    total: usize,
+                    full: usize,
+                    emulated: usize,
+                    degraded: usize,
+                    unsupported: usize,
+                    missing: usize,
+                }
+                let mut census: std::collections::HashMap<String, Tally> =
                     std::collections::HashMap::new();
-                for path in &inputs {
-                    if let Ok(archive) = KnwfParser::parse_file(path) {
-                        for node in &archive.nodes {
-                            let factory = node.node_type.as_deref().unwrap_or("unknown");
-                            *all_factories.entry(factory.to_string()).or_default() += 1;
+                let mut nodes_total = 0usize;
+                let mut nodes_missing = 0usize;
+                let mut files_ok = 0usize;
+                let mut files_err = 0usize;
+
+                for path in &files {
+                    let archive = match KnwfParser::parse_file(path) {
+                        Ok(a) => a,
+                        Err(_) => {
+                            files_err += 1;
+                            continue;
+                        }
+                    };
+                    files_ok += 1;
+                    for node in &archive.nodes {
+                        nodes_total += 1;
+                        let factory =
+                            extract_factory(node.node_type.as_deref(), &node.settings);
+                        let t = census.entry(factory.clone()).or_default();
+                        t.total += 1;
+                        match mapper.swanflow_type_of(&factory) {
+                            Some(sw_type) => match mapper.compat_for_type(sw_type) {
+                                "Full" => t.full += 1,
+                                "Emulated" => t.emulated += 1,
+                                "Degraded" => t.degraded += 1,
+                                _ => t.unsupported += 1,
+                            },
+                            None => {
+                                t.missing += 1;
+                                nodes_missing += 1;
+                            }
                         }
                     }
                 }
-                println!("  Unique factory types: {}", all_factories.len());
-                let mut sorted: Vec<_> = all_factories.into_iter().collect();
-                sorted.sort_by(|a, b| b.1.cmp(&a.1));
-                for (factory, count) in sorted.iter().take(20) {
-                    println!("  {} ({} occurrences)", factory, count);
+
+                let files_ok_s = files_ok.to_string();
+                let files_err_s = files_err.to_string();
+                let unique = census.len();
+                let mapped = census.values().filter(|t| t.missing == 0).count();
+                let missing = unique - mapped;
+                println!("  Workflows parsed: {} ({} failed)", files_ok_s, files_err_s);
+                println!(
+                    "  Nodes total: {}   missing-mapping nodes: {} ({:.1}%)",
+                    nodes_total,
+                    nodes_missing,
+                    if nodes_total > 0 {
+                        nodes_missing as f64 / nodes_total as f64 * 100.0
+                    } else {
+                        0.0
+                    }
+                );
+                println!(
+                    "  Unique factory types: {}   mapped: {}   missing: {}",
+                    unique, mapped, missing
+                );
+
+                // Top tables.
+                let mut by_total: Vec<_> = census.iter().collect();
+                by_total.sort_by(|a, b| b.1.total.cmp(&a.1.total));
+                println!("\n  Top 25 factories by node count (F=full E=emulated D=degraded U=unmapped):");
+                for (factory, t) in by_total.iter().take(25) {
+                    let status = if t.missing > 0 { "U" } else if t.full > 0 { "F" } else if t.emulated > 0 { "E" } else if t.degraded > 0 { "D" } else { "U" };
+                    println!(
+                        "  [{status}] {:<7}  F:{} E:{} D:{} U:{}   {}",
+                        t.total, t.full, t.emulated, t.degraded, t.missing, factory
+                    );
+                }
+                // The gap: most-occurring factories with NO mapping — these are
+                // the candidates a duckdb extension would close.
+                let mut gap: Vec<_> = census
+                    .iter()
+                    .filter(|(_, t)| t.missing > 0)
+                    .collect();
+                gap.sort_by(|a, b| b.1.total.cmp(&a.1.total));
+                println!("\n  Top 25 MISSING (unmapped) factories — extension candidates:");
+                for (factory, t) in gap.iter().take(25) {
+                    println!("  {:<7}  {}", t.total, factory);
+                }
+
+                // Machine-readable census for downstream analysis (JSON).
+                if let Some(out) = std::env::var_os("KNIME_SCAN_OUT") {
+                    let rows: Vec<serde_json::Value> = census
+                        .iter()
+                        .map(|(f, t)| {
+                            serde_json::json!({
+                                "factory": f,
+                                "total": t.total,
+                                "mapped": t.missing == 0,
+                                "compat": if t.missing > 0 {
+                                    "Unmapped"
+                                } else if t.full > 0 {
+                                    "Full"
+                                } else if t.emulated > 0 {
+                                    "Emulated"
+                                } else if t.degraded > 0 {
+                                    "Degraded"
+                                } else {
+                                    "Unsupported"
+                                },
+                            })
+                        })
+                        .collect();
+                    let doc = serde_json::json!({
+                        "files_total": files.len(),
+                        "files_ok": files_ok,
+                        "files_err": files_err,
+                        "nodes_total": nodes_total,
+                        "nodes_missing": nodes_missing,
+                        "factories_total": unique,
+                        "factories_mapped": mapped,
+                        "factories_missing": missing,
+                        "rows": rows,
+                    });
+                    if let Some(parent) = std::path::Path::new(&out).parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    std::fs::write(&out, serde_json::to_string_pretty(&doc).unwrap())
+                        .map_err(|e| anyhow::anyhow!("write census {}: {}", out.display(), e))?;
+                    println!("\n  Census written to {}", out.display());
                 }
             }
             KnimeCommands::ListMappings => {
@@ -2203,6 +2366,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         },
+#[cfg(unix)]
         Commands::Daemon { command } => {
             handle_daemon_command(command, cli.remote).await?;
         }
@@ -2237,6 +2401,7 @@ async fn main() -> anyhow::Result<()> {
 ///    mean the file was deleted out from under a running daemon (or the
 ///    daemon predates PID files) — still refuse to fork a second one.
 ///    In that case the PID is unknown and reported as 0.
+#[cfg(unix)]
 async fn probe_running_daemon(socket_path: &std::path::Path) -> Option<i32> {
     let pid_file = swanflow::core::engine::daemon::pid_path();
     if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
@@ -2262,6 +2427,7 @@ async fn probe_running_daemon(socket_path: &std::path::Path) -> Option<i32> {
     None
 }
 
+#[cfg(unix)]
 async fn handle_daemon_command(cmd: DaemonCommands, remote: Option<String>) -> anyhow::Result<()> {
     if let Some(ref host) = remote {
         return handle_remote_daemon(cmd, host).await;
@@ -2576,6 +2742,7 @@ async fn handle_daemon_command(cmd: DaemonCommands, remote: Option<String>) -> a
     }
 }
 
+#[cfg(unix)]
 async fn send_daemon_request(
     socket_override: &Option<PathBuf>,
     method: &str,
@@ -2592,6 +2759,7 @@ async fn send_daemon_request(
     }
 }
 
+#[cfg(unix)]
 async fn send_daemon_raw(
     socket_override: &Option<PathBuf>,
     method: &str,
@@ -2625,6 +2793,7 @@ async fn send_daemon_raw(
 // Remote daemon — SSH wrapper (Herdr --remote inspired)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+#[cfg(unix)]
 async fn handle_remote_daemon(cmd: DaemonCommands, host: &str) -> anyhow::Result<()> {
     use std::process::Command;
 
@@ -2786,6 +2955,7 @@ fn probe_local_llm_endpoint(default: &str) -> String {
     default.to_string()
 }
 
+#[cfg(unix)]
 fn run_ssh(host: &str, args: &[&str]) -> anyhow::Result<()> {
     let mut cmd = std::process::Command::new("ssh");
     cmd.arg(host);
@@ -2865,6 +3035,7 @@ mod main_tests {
 // Workflow attach — stream live events from daemon (Herdr-style)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+#[cfg(unix)]
 async fn attach_workflow(
     socket_override: &Option<PathBuf>,
     workflow_id: &str,

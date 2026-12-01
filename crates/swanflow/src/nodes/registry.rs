@@ -119,8 +119,8 @@ impl NodeRegistry {
         use crate::nodes::sql::SqlNode;
         use crate::nodes::transform::{
             AggregateNode, AiRouterNode, ConditionNode, FilterNode, ForEachNode, GraphMergerNode,
-            PivotNode, ProfilerNode, ProjectNode, SemanticCleanerNode, TableSchemaValidatorNode,
-            TableToVariableNode, VariableCreatorNode, WindowNode,
+            LiteralTableNode, PivotNode, ProfilerNode, ProjectNode, SemanticCleanerNode,
+            TableSchemaValidatorNode, TableToVariableNode, VariableCreatorNode, WindowNode,
         };
         #[cfg(feature = "wasm")]
         use crate::nodes::wasm::WasmNode;
@@ -204,6 +204,7 @@ impl NodeRegistry {
         self.register_node(Arc::new(ProfilerNode));
         self.register_node(Arc::new(PivotNode));
         self.register_node(Arc::new(VariableCreatorNode));
+        self.register_node(Arc::new(LiteralTableNode));
         self.register_node(Arc::new(TableToVariableNode));
         self.register_node(Arc::new(GraphMergerNode));
         self.register_node(Arc::new(TableSchemaValidatorNode));
