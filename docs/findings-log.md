@@ -178,6 +178,23 @@
   （仅行号随 B5 提交偏移）；`make gate-local` 纳入本地门
 
 ---
+### FL-15: 集成测试的 python 硬依赖（openpyxl）零文档，失败消息吞掉根因
+- `tests/excel_node_regression.rs` 用 `python3 -c "import openpyxl …"`
+  生成 xlsx fixture；`make test`（AGENTS.md 指定的提交前工作流）在没装
+  openpyxl 的机器上必挂，但 README/CONTRIBUTING 零提及该依赖；
+  fixture 助手只取 `.status()` 丢弃 python stderr，失败消息只有
+  「fixture creation failed」——用户看不到原因，也不知道下一步
+- caught by: 实施 `make test` 串行化时实测（2026-11-30，本机
+  ModuleNotFoundError: No module named 'openpyxl'）
+- should have been: docs —— 环境前提在测试引入时就该随测试一起写进
+  文档（同仓库文化：缺依赖要「响亮失败 + 给出修复命令」，如 plugin
+  build 输出缺失的处理）
+- guard now: 助手改 `.output()` 并把 stderr 与修复命令（`python3 -m pip
+  install openpyxl`）写进断言消息；CONTRIBUTING.md Testing 节补环境
+  前提与当前实测基线（顺带清掉硬编码的他人机器 `LD_LIBRARY_PATH` 与
+  过时的 84/129 基线）
+
+---
 ## Tally（每 10 条更新）
 
 | should have been | 条数 |
@@ -186,8 +203,9 @@
 | gate（派生矩阵/门自身平台可运行性） | 3（FL-2/13/14） |
 | unit + layering 门 | 1（FL-4） |
 | unit（行指纹的属性测试） | 1（FL-7） |
+| docs（环境前提随测试入库） | 1（FL-15） |
 
-**结论（14 条样本）**：系统性失守层仍是 **unit 的契约面**。第二批 5 条
+**结论（15 条样本）**：系统性失守层仍是 **unit 的契约面**。第二批 5 条
 （FL-8..12）里 5 条全部是「错误/成功/输入契约」类单测缺失：配置契约
 （FL-8）、重试契约（FL-9）、结束条件契约（FL-10）、输入解析契约（FL-11）、
 工具输出契约（FL-12）。其中 4 条由评审代码路径发现、红测复现后才转绿——

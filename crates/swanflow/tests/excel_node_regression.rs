@@ -21,7 +21,7 @@ fn make_xlsx(path: &str, rows: Vec<Vec<&str>>) {
         .map(|r| format!("ws.append({:?})", r))
         .collect::<Vec<_>>()
         .join(";");
-    let st = std::process::Command::new("python3")
+    let out = std::process::Command::new("python3")
         .args([
             "-c",
             &format!(
@@ -29,9 +29,17 @@ fn make_xlsx(path: &str, rows: Vec<Vec<&str>>) {
                 rows_lit, path
             ),
         ])
-        .status()
+        .output()
         .unwrap();
-    assert!(st.success(), "fixture creation failed");
+    // Fail loud with the ROOT CAUSE and the next step: the usual failure is
+    // a missing `openpyxl` module, and the bare "fixture creation failed"
+    // gave no hint (the python traceback was discarded).
+    assert!(
+        out.status.success(),
+        "xlsx fixture creation failed — python3 stderr: {}\n\
+         Fix: `python3 -m pip install openpyxl`",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// Bug 15: infer_schema must surface the REAL header names (all Utf8), not

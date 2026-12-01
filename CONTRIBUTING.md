@@ -55,13 +55,16 @@ That's it — no other files change. Then add unit tests for the builder
 ## Testing
 
 - `cargo check --workspace` must be zero-error.
-- Run crate tests with the Python bridge available:
-
-  ```sh
-  export LD_LIBRARY_PATH=/home/lhy/.local/share/uv/python/cpython-3.11.14-linux-x86_64-gnu/lib
-  CARGO_BUILD_JOBS=4 cargo test -p swanflow --lib <filter>
-  ```
-
-- Baseline: `swanflow-core` 84/84 green; main crate 129 green + known
-  pre-existing failures (templating mustache, duckdb in-memory table) that
-  are unrelated to schema/middleware work.
+- `make test` runs the full workspace suite serially.
+  `--test-threads=1` is required, not a preference: the suite opens real
+  DuckDB files and shares env vars, and parallel execution produces a
+  reproducible spurious failure (same constraint as CI).
+- Environment prerequisite: the excel integration tests
+  (`crates/swanflow/tests/excel_node_regression.rs`) generate xlsx
+  fixtures with `python3`, so `python3 -m pip install openpyxl` must have
+  been done. The test fails loudly with the missing-module traceback if
+  not.
+- Baseline (measured 2026-11-30, macOS, `make test` serial):
+  `swanflow` 541 passed + 3 ignored (2 network, 1 registry marker);
+  `swanflow-core` 91; `swanflow-ai` 42; `swanflow-knime` 9 + 3 ignored
+  (shaper fixtures); `swanflow-plugin-quality` 12; 0 failed.

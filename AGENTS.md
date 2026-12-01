@@ -34,7 +34,7 @@ and an AI analyst agent. Five crates: `swanflow-core`, `swanflow`,
 
 ```bash
 make check    # cargo check --workspace (fast; needs DUCKDB_DOWNLOAD_LIB=1)
-make test     # cargo test --workspace
+make test     # cargo test --workspace (serial: --test-threads=1, required)
 make gate-local  # local mirror of the CI gate (fmt/check/no-unwrap/clippy/doc/test serial); must be green before any direct push to main while CI is down
 make release  # optimized single binary -> target/release/swanflow
 ```

@@ -38,8 +38,11 @@ gate-local:
 	$(GATE_ENV) cargo test --lib -- --test-threads=1
 	$(GATE_ENV) cargo test --doc
 
+# `-- --test-threads=1` is required, not a preference: the suite opens real
+# DuckDB files and shares env vars, and parallel execution produces a
+# reproducible spurious failure (same constraint as ci.yml).
 test:
-	$(DUCKDB_ENV) cargo test --workspace
+	$(DUCKDB_ENV) cargo test --workspace -- --test-threads=1
 
 clean:
 	cargo clean

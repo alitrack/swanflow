@@ -88,6 +88,15 @@ SemVer. One entry per change, committed in the same PR as the change.
     runs exactly that module's ignored tests.
   - `.gitignore` no longer lists `openspec/` (361 openspec files are tracked;
     the entry forced `git add -f` and hid new openspec files from status).
+  - `make test` runs the workspace suite serially
+    (`-- --test-threads=1`), matching the CI constraint; the documented
+    pre-commit workflow no longer risks the reproducible parallel-run
+    spurious failure.
+  - The excel integration tests' fixture helper now reports the python
+    stderr and the fix (`python3 -m pip install openpyxl`) instead of the
+    unactionable "fixture creation failed" (FL-15); CONTRIBUTING.md's
+    Testing section documents the openpyxl prerequisite and replaces the
+    stale hardcoded `LD_LIBRARY_PATH` and outdated baseline numbers.
 
 ## [0.1.0] — unreleased baseline
 
