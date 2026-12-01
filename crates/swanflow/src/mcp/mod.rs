@@ -245,6 +245,7 @@ pub fn error_response(id: JsonValue, code: i64, message: impl Into<String>) -> J
     }
 }
 
+pub mod approval;
 pub mod client;
 pub mod http;
 pub mod server;

@@ -21,7 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 struct Cli {
     /// Remote host for daemon commands (SSH target, e.g. sa@10.10.10.131)
     #[arg(short = 'r', long, global = true)]
-#[cfg(unix)]
+    #[cfg(unix)]
     remote: Option<String>,
 
     #[command(subcommand)]
@@ -94,7 +94,7 @@ enum Commands {
     },
 
     /// Daemon mode — start a persistent workflow server (Herdr-inspired)
-#[cfg(unix)]
+    #[cfg(unix)]
     Daemon {
         #[command(subcommand)]
         command: DaemonCommands,
@@ -550,6 +550,28 @@ enum McpCommands {
 
         /// JSON arguments for the tool
         tool_args: String,
+    },
+
+    /// Approve or deny a pending MCP run request (approval-gated execution)
+    Approve {
+        /// Request id returned by the MCP `request_run` tool (omit with --list)
+        request_id: Option<String>,
+
+        /// Deny instead of approve
+        #[arg(long)]
+        deny: bool,
+
+        /// Reason recorded with the decision
+        #[arg(long)]
+        reason: Option<String>,
+
+        /// List pending requests instead of deciding
+        #[arg(long)]
+        list: bool,
+
+        /// Approval store path (default ~/.swanflow/mcp_approvals.json)
+        #[arg(long)]
+        store: Option<PathBuf>,
     },
 }
 
@@ -1762,6 +1784,22 @@ async fn main() -> anyhow::Result<()> {
                 let server = McpServer::new(engine, registry);
                 server.run().await?;
             }
+            McpCommands::Approve {
+                request_id,
+                deny,
+                reason,
+                list,
+                store,
+            } => {
+                let path = store.unwrap_or_else(swanflow::mcp::approval::default_store_path);
+                swanflow::mcp::approval::cli_approve(
+                    &path,
+                    request_id.as_deref(),
+                    deny,
+                    reason.as_deref(),
+                    list,
+                )?;
+            }
             McpCommands::Tools { command, args } => {
                 println!(
                     "🔧 Connecting to MCP server: {} {}",
@@ -2067,7 +2105,8 @@ async fn main() -> anyhow::Result<()> {
                                 let p = ent.path();
                                 if p.is_dir() {
                                     stack.push(p);
-                                } else if p.extension()
+                                } else if p
+                                    .extension()
                                     .and_then(|e| e.to_str())
                                     .map(|e| e == "knwf" || e == "knar")
                                     .unwrap_or(false)
@@ -2114,8 +2153,7 @@ async fn main() -> anyhow::Result<()> {
                     files_ok += 1;
                     for node in &archive.nodes {
                         nodes_total += 1;
-                        let factory =
-                            extract_factory(node.node_type.as_deref(), &node.settings);
+                        let factory = extract_factory(node.node_type.as_deref(), &node.settings);
                         let t = census.entry(factory.clone()).or_default();
                         t.total += 1;
                         match mapper.swanflow_type_of(&factory) {
@@ -2138,7 +2176,10 @@ async fn main() -> anyhow::Result<()> {
                 let unique = census.len();
                 let mapped = census.values().filter(|t| t.missing == 0).count();
                 let missing = unique - mapped;
-                println!("  Workflows parsed: {} ({} failed)", files_ok_s, files_err_s);
+                println!(
+                    "  Workflows parsed: {} ({} failed)",
+                    files_ok_s, files_err_s
+                );
                 println!(
                     "  Nodes total: {}   missing-mapping nodes: {} ({:.1}%)",
                     nodes_total,
@@ -2157,9 +2198,21 @@ async fn main() -> anyhow::Result<()> {
                 // Top tables.
                 let mut by_total: Vec<_> = census.iter().collect();
                 by_total.sort_by(|a, b| b.1.total.cmp(&a.1.total));
-                println!("\n  Top 25 factories by node count (F=full E=emulated D=degraded U=unmapped):");
+                println!(
+                    "\n  Top 25 factories by node count (F=full E=emulated D=degraded U=unmapped):"
+                );
                 for (factory, t) in by_total.iter().take(25) {
-                    let status = if t.missing > 0 { "U" } else if t.full > 0 { "F" } else if t.emulated > 0 { "E" } else if t.degraded > 0 { "D" } else { "U" };
+                    let status = if t.missing > 0 {
+                        "U"
+                    } else if t.full > 0 {
+                        "F"
+                    } else if t.emulated > 0 {
+                        "E"
+                    } else if t.degraded > 0 {
+                        "D"
+                    } else {
+                        "U"
+                    };
                     println!(
                         "  [{status}] {:<7}  F:{} E:{} D:{} U:{}   {}",
                         t.total, t.full, t.emulated, t.degraded, t.missing, factory
@@ -2167,10 +2220,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 // The gap: most-occurring factories with NO mapping — these are
                 // the candidates a duckdb extension would close.
-                let mut gap: Vec<_> = census
-                    .iter()
-                    .filter(|(_, t)| t.missing > 0)
-                    .collect();
+                let mut gap: Vec<_> = census.iter().filter(|(_, t)| t.missing > 0).collect();
                 gap.sort_by(|a, b| b.1.total.cmp(&a.1.total));
                 println!("\n  Top 25 MISSING (unmapped) factories — extension candidates:");
                 for (factory, t) in gap.iter().take(25) {
@@ -2366,7 +2416,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         },
-#[cfg(unix)]
+        #[cfg(unix)]
         Commands::Daemon { command } => {
             handle_daemon_command(command, cli.remote).await?;
         }
