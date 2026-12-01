@@ -1,7 +1,8 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::DFSchemaRef;
+use datafusion::common::{DFSchema, DFSchemaRef};
+use datafusion::logical_expr::EmptyRelation;
 use datafusion::logical_expr::Extension;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::UserDefinedLogicalNodeCore;
@@ -101,14 +102,16 @@ impl NodeBehavior for ProjectNode {
                 "type": "object",
                 "properties": {
                     "exprs": { "type": "array", "items": { "type": "string" } }
-                },
-                "required": ["exprs"]
+                }
             }),
         }
     }
 
-    fn validate(&self, config: &JsonValue) -> Result<()> {
-        cfg::required_array(config, "exprs")?;
+    fn validate(&self, _config: &JsonValue) -> Result<()> {
+        // `exprs` is optional: when absent the node degrades to identity
+        // (SELECT *) rather than failing. This keeps degraded workflows
+        // (e.g. KNIME import of a column filter/rename whose config used a
+        // different key) runnable end-to-end.
         Ok(())
     }
 
@@ -124,13 +127,23 @@ impl NodeBehavior for ProjectNode {
         if inputs.is_empty() {
             anyhow::bail!("ProjectNode requires at least one input");
         }
-        let select_cols = cfg::required_string_array(config, "exprs")?;
         let ctx = SessionContext::new();
         let df = DataFrame::new(ctx.state(), inputs[0].clone());
         ctx.register_table("project_input", df.into_view())?;
-        // P2-1a: quote each column identifier to close name-based SQL injection.
-        let cols: Vec<String> = select_cols.iter().map(|c| quote_ident(c)).collect();
-        let sql = format!("SELECT {} FROM project_input", cols.join(", "));
+        // Optional projection. `exprs` present -> quote each identifier
+        // (P2-1a: close name-based SQL injection). Absent/empty -> identity
+        // (SELECT *) so a degraded/unknown config still passes data through.
+        let select_cols: Vec<String> = cfg::optional_string_array(config, "exprs")
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| !c.is_empty())
+            .map(|c| quote_ident(&c))
+            .collect();
+        let sql = if select_cols.is_empty() {
+            "SELECT * FROM project_input".to_string()
+        } else {
+            format!("SELECT {} FROM project_input", select_cols.join(", "))
+        };
         let projected = ctx.sql(&sql).await?;
         Ok(vec![projected.into_optimized_plan()?])
     }
@@ -668,26 +681,32 @@ impl NodeBehavior for VariableCreatorNode {
 
         // Build a SQL SELECT with literal values for each key/value pair.
         // NOTE: the compiler injects reserved metadata keys (e.g. impl_version)
-        // into the config object before it reaches the node — skip anything
-        // that is not a string-valued user variable instead of erroring.
-        // Caught by wf64 E2E (Variable 'impl_version' must be a string).
+        // into the config object before it reaches the node — skip them
+        // instead of erroring. Caught by wf64 E2E.
         const RESERVED: &[&str] = &["impl_version", "config_version"];
         let mut select_parts = Vec::new();
-        let mut user_vars = 0usize;
         for (key, value) in obj {
             if RESERVED.contains(&key.as_str()) {
                 continue;
             }
-            let val_str = value
-                .as_str()
-                .ok_or_else(|| anyhow!("Variable '{}' must be a string", key))?;
-            user_vars += 1;
+            // Accept any scalar value (KNIME variable values are typed
+            // str/int/long/double/bool): stringify numerics and booleans.
+            let val_str = match value {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
             // Escape single quotes in the value by doubling them
             let escaped = val_str.replace('\'', "''");
             select_parts.push(format!("'{}' as \"{}\"", escaped, key));
         }
-        if user_vars == 0 {
-            anyhow::bail!("VariableCreatorNode requires at least one string-valued variable");
+        // No usable user variables: degrade to an empty relation instead of
+        // failing (degraded workflows must stay runnable end-to-end).
+        if select_parts.is_empty() {
+            let empty_schema = Arc::new(DFSchema::empty());
+            return Ok(vec![LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: empty_schema,
+            })]);
         }
 
         let ctx = SessionContext::new();

@@ -2348,6 +2348,153 @@ impl KnimeNodeMapper {
             }
         );
 
+        // ─── Expression row mapper (210 nodes in census) ───
+        // KNIME expression scripts ($[col], join(), remove_chars(), …) are a
+        // non-SQL dialect; the honest degraded mapping is identity: keep the
+        // input unchanged so the workflow keeps running and the script stays
+        // recoverable from the original .knwf for a future translator.
+        def!(
+            "org.knime.base.expressions.node.row.mapper.ExpressionRowMapperNodeFactory",
+            "core.sql",
+            |_| json!({
+                "query": "SELECT * FROM input_0",
+                "_degraded": "KNIME expression row mapper: script not translatable, identity applied"
+            })
+        );
+        def!(
+            "org.knime.base.expressions.node.ExpressionNodeFactory",
+            "core.sql",
+            |_| json!({"query": "SELECT * FROM input_0"})
+        );
+        def!(
+            "org.knime.base.expressions.node.variable.ExpressionFlowVariableNodeFactory",
+            "core.sql",
+            |_| json!({"query": "SELECT * FROM input_0"})
+        );
+
+        // ─── Variable Creator (105 nodes in census) ───
+        // KNIME builds a one-row variable table from typed name/value pairs
+        // (types[] is the KNIME type per column: str/int/long/double/bool).
+        // core.flow.variable_creator produces exactly that: a literal SELECT.
+        // Values honor KNIME's declared type; anything unparseable stays a
+        // string (KNIME's own fallback).
+        def!(
+            "org.knime.base.node.io.variablecreator.VariableCreatorNodeFactory",
+            "core.flow.variable_creator",
+            |s| {
+                let mut v = serde_json::Map::new();
+                if let Some(vars) = s.get("model").and_then(|m| m.get("variables")) {
+                    let names = vars
+                        .get("names")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let values = vars
+                        .get("values")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let types = vars
+                        .get("types")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    for i in 0..names.len() {
+                        let name = names
+                            .get(i)
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let raw = match values.get(i) {
+                            Some(serde_json::Value::String(sv)) => sv.clone(),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
+                        };
+                        let ty = types
+                            .get(i)
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("str");
+                        let val = match ty {
+                            "int" | "long" => raw
+                                .trim()
+                                .parse::<i64>()
+                                .map(serde_json::Value::from)
+                                .unwrap_or_else(|_| raw.clone().into()),
+                            "double" | "float" => raw
+                                .trim()
+                                .parse::<f64>()
+                                .map(serde_json::Value::from)
+                                .unwrap_or_else(|_| raw.clone().into()),
+                            "bool" => match raw.trim() {
+                                "true" => serde_json::Value::Bool(true),
+                                "false" => serde_json::Value::Bool(false),
+                                other => other.to_owned().into(),
+                            },
+                            _ => raw.into(),
+                        };
+                        v.insert(name, val);
+                    }
+                }
+                if v.is_empty() {
+                    v.insert(
+                        "_variable_creator".to_string(),
+                        json!("KNIME variable creator without named variables"),
+                    );
+                }
+                serde_json::Value::Object(v)
+            }
+        );
+
+        // ─── JSONPath multi-column extract (124 nodes in census) ───
+        // KNIME paths are $['a']['b'][0] — already valid DuckDB JSON paths,
+        // so each extraction is a one-to-one json_extract.
+        def!(
+            "org.knime.json.node.jsonpath.multi.JSONPathNodeFactory",
+            "core.sql",
+            |s| {
+                let col = s
+                    .get("model")
+                    .and_then(|m| m.get("input.column"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let paths: Vec<String> = s
+                    .get("model")
+                    .and_then(|m| m.get("jsonpath"))
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect())
+                    .unwrap_or_default();
+                let names: Vec<String> = s
+                    .get("model")
+                    .and_then(|m| m.get("newColumnName"))
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect())
+                    .unwrap_or_default();
+                if col.is_empty() || paths.is_empty() {
+                    return json!({"query": "SELECT * FROM input_0"});
+                }
+                let col_id = format!("\"{}\"", col.replace('"', "\"\""));
+                let mut select = vec!["*".to_string()];
+                for (i, p) in paths.iter().enumerate() {
+                    let name = names
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| format!("json_col_{}", i));
+                    let name_id = format!("\"{}\"", name.replace('"', "\"\""));
+                    select.push(format!(
+                        "json_extract({}, {}) AS {}",
+                        col_id,
+                        sq_lit(p),
+                        name_id
+                    ));
+                }
+                json!({"query": format!("SELECT {} FROM input_0", select.join(", "))})
+            }
+        );
+
         // ─── Deep Learning / Keras ───
         def!(
             "org.knime.dl.keras.base.nodes.layers.DLKerasInputLayerNodeFactory",
@@ -6058,16 +6205,18 @@ impl KnimeNodeMapper {
                     (def.config_fn)(&knime_node.settings),
                 )
             } else {
-                // Fail-closed: an unmapped factory must produce a real,
-                // registered node type with a human-readable reason, not an
-                // invented `pass_through` type that the engine has no
-                // implementation for (that surfaced as "missing node
-                // implementation for 'pass_through'" at execution time).
+                // Degraded pass-through: an unmapped factory becomes the
+                // registered `core.util.unknown` node, which lets upstream data
+                // flow through unchanged. Historically this was fail-closed
+                // (hard stop at the first unmapped node — that blocked 290 of
+                // 328 census workflows before any node executed); the user
+                // approved degraded execution so real workflows keep running
+                // end-to-end. The WARN below is the audit trail.
                 let resolved = self.resolve_node(knime_node.node_type.as_deref(), &knime_node.settings);
                 let (t, cfg) = resolved;
                 if t == "core.util.unknown" {
                     tracing::warn!(
-                        "Unknown KNIME node type: {} (id={}), mapped to placeholder with Python-UDF hint",
+                        "Unknown KNIME node type: {} (id={}), degraded to pass-through (data flows through unchanged)",
                         factory,
                         knime_node.id
                     );
