@@ -3167,6 +3167,10 @@ fn load_workflow(file: PathBuf) -> anyhow::Result<Workflow> {
     } else {
         serde_json::from_str(&content)?
     };
+    // SQL template files expand here (same contract as lib::load_workflow_file).
+    let base_dir = file.parent().map(|p| p.to_path_buf());
+    let mut workflow = workflow;
+    swanflow::nodes::sql_template::expand_templates(&mut workflow, base_dir.as_deref())?;
     Ok(workflow)
 }
 

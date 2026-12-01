@@ -1310,11 +1310,15 @@ impl McpServer {
 /// Parse a workflow from YAML or JSON text (JSON detected by leading '{').
 fn parse_workflow(yaml_str: &str) -> anyhow::Result<Workflow> {
     let trimmed = yaml_str.trim();
-    if trimmed.starts_with('{') {
-        Ok(serde_json::from_str(trimmed)?)
+    let mut workflow: Workflow = if trimmed.starts_with('{') {
+        serde_json::from_str(trimmed)?
     } else {
-        Ok(serde_yaml::from_str(trimmed)?)
-    }
+        serde_yaml::from_str(trimmed)?
+    };
+    // SQL template files expand here too: MCP-supplied workflows resolve
+    // template paths relative to the server's working directory.
+    crate::nodes::sql_template::expand_templates(&mut workflow, None)?;
+    Ok(workflow)
 }
 
 impl RegisteredWorkflow {

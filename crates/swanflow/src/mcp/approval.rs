@@ -348,7 +348,7 @@ impl ApprovalStore {
                 let snapshot = req.clone();
                 drop(map);
                 self.persist()?;
-                return Ok(Launch::First(Box::new(snapshot)));
+                Ok(Launch::First(Box::new(snapshot)))
             }
             other => Err(anyhow!(
                 "approval request '{id}' is not launchable (status: {other:?})"
