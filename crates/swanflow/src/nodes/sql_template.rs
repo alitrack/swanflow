@@ -27,15 +27,19 @@
 //!   table `core.sql.duckdb` builds from port 0);
 //! - `{{ result }}` in a test → `"input_0"` of the guard (the main node's
 //!   output);
-//! - `{{ <param> }}` stays in the query and is resolved by the engine's
-//!   context templating (`{{key}}` → raw value; identifiers/numbers pass
-//!   through, string literals must carry their own quotes).
+//! - `{{ <param> }}` is **replaced at expansion time** with a rendered SQL
+//!   literal: `column` → validated identifier, `number` → numeric literal,
+//!   `string` → quoted with `''` doubling, `expression` → verbatim (explicit
+//!   author opt-in). Nothing is written to the workflow context, so call-side
+//!   params can never re-point an already-expanded (and approved) query.
 //!
-//! Param precedence: template default < node config `params` < call-side
-//! params (MCP `params` / workflow context already in the yaml).
+//! Param precedence: template default < node config `params`. There is no
+//! call-side override — re-expanding with different values is a different
+//! workflow, which the approval gate treats as such.
 //!
-//! Expansion is idempotent: template node ids are UUIDv5 over the template
-//! path + role, so re-expanding the same file produces the same graph.
+//! Expansion is idempotent: generated node ids are UUIDv5 over the
+//! *referencing node's* id + role (not the template path), so re-expanding the
+//! same file is a no-op and two nodes may share one `.sql` without colliding.
 
 use crate::core::graph::{EdgeInstance, NodeInstance, Workflow};
 use crate::nodes::NodeState;
@@ -119,6 +123,11 @@ impl ParamKind {
                 let s = value
                     .as_str()
                     .ok_or_else(|| anyhow!("param '{name}' is string, got {value}"))?;
+                // Quote doubling is the whole escape: DuckDB does NOT treat
+                // backslash as an escape introducer (measured: length('a\b')=3,
+                // length('a\\b')=4), so doubling it would silently mutate data,
+                // and a payload like `x\'; DROP TABLE t; --` still parses as one
+                // literal (measured: returned as 34 chars of data).
                 Ok(format!("'{}'", s.replace('\'', "''")))
             }
             ParamKind::Expression => {
@@ -833,6 +842,12 @@ GROUP BY ALL
             must(kind.render_literal("p", &json!("x'; DROP TABLE t; --"),)),
             "'x''; DROP TABLE t; --'"
         );
+        // Backslash is NOT an escape introducer in DuckDB (measured:
+        // length('a\b')=3, length('a\\b')=4), so a payload whose quote follows a
+        // backslash is still contained by quote doubling alone — and "also
+        // escape the backslash" would corrupt data instead of helping.
+        // Measured: `'back\''; SELECT 777; --'` returns one 34-char value.
+        assert_eq!(must(kind.render_literal("p", &json!("x\\'"))), "'x\\'''");
     }
 
     #[test]
