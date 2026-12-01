@@ -781,7 +781,11 @@ impl NodeBehavior for LiteralTableNode {
         // rectangular); pad shorter ones with NULL.
         let rows = columns
             .iter()
-            .map(|c| c.get("values").and_then(|v| v.as_array()).map_or(0, |v| v.len()))
+            .map(|c| {
+                c.get("values")
+                    .and_then(|v| v.as_array())
+                    .map_or(0, |v| v.len())
+            })
             .max()
             .unwrap_or(0);
 
