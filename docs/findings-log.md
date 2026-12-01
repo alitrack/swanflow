@@ -154,16 +154,40 @@
   测试 `execute_sql_returns_row_data` / `execute_sql_handles_nulls_and_empty`
 
 ---
+### FL-13: clippy 门判定平台相关 —— macOS 恒红、Linux CI 恒绿
+- `daemon.rs` 的 `parse_cmdline`/`cmdline_is_daemon` 只被
+  `#[cfg(target_os = "linux")]` 分支引用；macOS 上两函数成死代码，
+  `cargo clippy --lib -- -D warnings` 报 2 个 dead-code 错（48/61 行），
+  Linux CI 恒绿 —— 同一棵树、同一命令、两个门
+- caught by: 本地跑 gate 时实测（2026-11-30，pristine main 与 fix 分支
+  双树均在 macOS 上 2 错）
+- should have been: gate —— 「lint 门的判定必须与目标平台无关」是门本身的
+  契约；门在主要开发平台恒红，等价于门不存在（开发者会绕开或忽略它）
+- guard now: 两函数加 `#[cfg(target_os = "linux")]`（与引用点同平台条件），
+  macOS/Linux 同判定；`make gate-local` 把 clippy 纳入本地门
+
+### FL-14: no-unwrap 门在 macOS 自带 bash 3.2 下不可运行
+- `check-no-unwrap.sh` 用 `declare -A`（bash 4+ 关联数组）；macOS 自带
+  `/bin/bash` 是 3.2，脚本在发现循环即被 `set -e` 杀掉。当时观察到
+  「EXIT=0」是 `| tail` 管道吞掉退出码的测量假象——门静默未执行
+- caught by: 本地移植时发现（bash 3.2 下 set -e 报错退出；管道掩盖了它）
+- should have been: gate —— 门必须在其运行的所有开发机上可运行；
+  「本地跑过」的证据必须来自门自己的退出码，不能来自管道尾部的输出
+- guard now: 关联数组 → `mktemp` 成员文件 + `grep -qxF`（语义不变，
+  基线 124 不变）；bash 3.2 与 bash 5 下计数一致、命中行逐行一致
+  （仅行号随 B5 提交偏移）；`make gate-local` 纳入本地门
+
+---
 ## Tally（每 10 条更新）
 
 | should have been | 条数 |
 |---|---|
 | unit（节点契约/错误处理/agent 结束条件/工具输出契约） | 9（FL-1/3/5/6/8/9/10/11/12） |
-| gate（派生矩阵挂 CI） | 1（FL-2） |
+| gate（派生矩阵/门自身平台可运行性） | 3（FL-2/13/14） |
 | unit + layering 门 | 1（FL-4） |
 | unit（行指纹的属性测试） | 1（FL-7） |
 
-**结论（12 条样本）**：系统性失守层仍是 **unit 的契约面**。第二批 5 条
+**结论（14 条样本）**：系统性失守层仍是 **unit 的契约面**。第二批 5 条
 （FL-8..12）里 5 条全部是「错误/成功/输入契约」类单测缺失：配置契约
 （FL-8）、重试契约（FL-9）、结束条件契约（FL-10）、输入解析契约（FL-11）、
 工具输出契约（FL-12）。其中 4 条由评审代码路径发现、红测复现后才转绿——

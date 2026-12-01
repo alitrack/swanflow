@@ -35,6 +35,7 @@ and an AI analyst agent. Five crates: `swanflow-core`, `swanflow`,
 ```bash
 make check    # cargo check --workspace (fast; needs DUCKDB_DOWNLOAD_LIB=1)
 make test     # cargo test --workspace
+make gate-local  # local mirror of the CI gate (fmt/check/no-unwrap/clippy/doc/test serial); must be green before any direct push to main while CI is down
 make release  # optimized single binary -> target/release/swanflow
 ```
 
@@ -95,6 +96,12 @@ commit directly to `main`. Never `git add -A` — add files explicitly; other
 agents/sessions may have uncommitted work in the same tree. If the working
 tree is dirty with changes that are not yours, do not touch or report them;
 use `git worktree` for isolated work.
+
+**CI-down exception (2026-11-30):** while the CI account is suspended for
+payment, a direct push to `main` is permitted ONLY when
+`make gate-local` is fully green in the same tree AND the commit message
+records `CI-down: <reason> <date>`. This exception is time-boxed: when CI is
+restored, normal PR review applies again and the exception lapses.
 
 ## Documentation
 

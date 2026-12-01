@@ -72,6 +72,22 @@ SemVer. One entry per change, committed in the same PR as the change.
 
 ### Changed
 - ADR-014 Stage 4: webhook push triggers for CDC pipelines (#1).
+- Dev tooling — local gate hardening (CI-down window):
+  - `make gate-local`: local mirror of the CI gate (fmt / check / no-unwrap /
+    clippy / doc / serial lib tests / doc tests, `RUSTFLAGS=-D warnings`).
+    Per AGENTS.md it is the precondition for a direct push to `main` while
+    CI is suspended, with `CI-down: <reason> <date>` in the commit message.
+  - The clippy gate is platform-neutral: two `daemon.rs` cmdline helpers are
+    now `#[cfg(target_os = "linux")]` (matching their only call sites),
+    removing the macOS-only dead-code false positive (FL-13).
+  - `scripts/ci/check-no-unwrap.sh` runs on macOS stock bash 3.2 (no
+    associative arrays; same semantics, same 124 baseline, line-for-line
+    identical hits under bash 5) (FL-14).
+  - The two network-dependent datasource tests are `#[ignore]`d from the
+    default offline suite; CI gains an independent `network-tests` job that
+    runs exactly that module's ignored tests.
+  - `.gitignore` no longer lists `openspec/` (361 openspec files are tracked;
+    the entry forced `git add -f` and hid new openspec files from status).
 
 ## [0.1.0] — unreleased baseline
 

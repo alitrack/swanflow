@@ -19,6 +19,9 @@
 #
 # Fail-closed (was `set -uo pipefail`, no -e): an mktemp / scanner / count
 # failure must NOT fall through to exit 0.
+#
+# Portable to macOS stock /bin/bash 3.2 (no `declare -A`); the exempt-file
+# membership table is a temp file + grep (FL-14).
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -55,7 +58,9 @@ extract_test_mods() {
 }
 
 # Discover all separate-file test-module bodies up front (Rust-aware #4).
-declare -A TEST_MOD_FILE=()
+# bash 3.2 has no associative arrays, so the membership table is a temp file
+# of one path per line, tested with `grep -qxF` (FL-14).
+EXEMPT_FILE=$(mktemp)
 for d in "${SRC_GLOB[@]}"; do
   [ -d "$d" ] || continue
   while IFS= read -r f; do
@@ -63,7 +68,7 @@ for d in "${SRC_GLOB[@]}"; do
     while IFS= read -r mname; do
       [ -n "$mname" ] || continue
       for cand in "$dir/$mname.rs" "$dir/$mname/mod.rs"; do
-        [ -f "$cand" ] && TEST_MOD_FILE["$cand"]=1
+        [ -f "$cand" ] && printf '%s\n' "$cand" >> "$EXEMPT_FILE"
       done
     done < <(extract_test_mods "$f")
   done < <(find "$d" -name '*.rs' -type f)
@@ -111,14 +116,14 @@ BEGIN { in_test=0; pending=0; depth=0 }
 '
 
 tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
+trap 'rm -f "$tmp" "$EXEMPT_FILE"' EXIT
 for d in "${SRC_GLOB[@]}"; do
   [ -d "$d" ] || continue
   while IFS= read -r f; do
     base=$(basename "$f")
     case "$base" in *_test.rs|test_*.rs) continue ;; esac
     case "$f" in */tests/*|*/benches/*|*/examples/*) continue ;; esac
-    [ -n "${TEST_MOD_FILE[$f]:-}" ] && continue
+    grep -qxF -- "$f" "$EXEMPT_FILE" && continue
     awk -v P="$f" "$AWK_PROG" "$f"
   done < <(find "$d" -name '*.rs' -type f)
 done | sort -u > "$tmp"

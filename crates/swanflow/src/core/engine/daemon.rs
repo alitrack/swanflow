@@ -45,6 +45,12 @@ pub fn pid_path() -> PathBuf {
 ///
 /// The kernel stores argv NUL-separated (with a trailing NUL); this
 /// splits on NUL, drops empty chunks, and tolerates non-UTF8 args.
+///
+/// Linux-only: `is_swanflow_daemon` references it exclusively from its
+/// `#[cfg(target_os = "linux")]` branch, so the attribute keeps the
+/// clippy gate (`-D warnings`) green on non-Linux hosts instead of
+/// flagging both helpers as dead code (FL-13).
+#[cfg(target_os = "linux")]
 fn parse_cmdline(raw: &[u8]) -> Vec<String> {
     raw.split(|&b| b == 0)
         .filter(|chunk| !chunk.is_empty())
@@ -58,6 +64,9 @@ fn parse_cmdline(raw: &[u8]) -> Vec<String> {
 /// `/tmp/daemon.sock` cannot false-positive. A dead daemon's recycled
 /// PID will have a different argv, which is what keeps us from
 /// killing (or deferring to) an innocent process.
+///
+/// Linux-only for the same reason as [`parse_cmdline`] (FL-13).
+#[cfg(target_os = "linux")]
 fn cmdline_is_daemon(args: &[String]) -> bool {
     let has_subcommand = args.iter().any(|a| a == "daemon");
     let has_foreground = args.iter().any(|a| a == "--foreground");
@@ -2174,6 +2183,11 @@ mod watched_persistence_tests {
 // PID-identity guard tests (start/stop double-daemon + PID-reuse fix)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+// Linux-gated with the functions under test (FL-13): `parse_cmdline` and
+// `cmdline_is_daemon` only exist under `#[cfg(target_os = "linux")]`, so
+// on other platforms this module would not compile. On Linux CI the full
+// module still runs (the last test was already Linux-only).
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod daemon_pid_identity_tests {
     use super::*;

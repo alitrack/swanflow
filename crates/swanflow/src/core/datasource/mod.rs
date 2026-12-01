@@ -2169,6 +2169,8 @@ mod duckdb_write_sink_tests {
         std::fs::remove_file(&db).ok();
     }
 
+    #[ignore = "requires network: fetches a live fixture over HTTP; run in CI via the
+    network-tests job, not in the offline default suite"]
     #[test]
     fn write_batches_scd2_closed_version_carries_a_real_timestamp() {
         // `_valid_to` must be a wall-clock timestamp at (or just before) the
@@ -2345,6 +2347,8 @@ mod duckdb_write_sink_tests {
     /// Diagnostic: probe the real bundled version against the live JSON API
     /// (jsonplaceholder's Content-Length header is wrong, which trips
     /// httpfs's length check), with and without force_download.
+    #[ignore = "requires network: probes the live jsonplaceholder API; run in CI via
+    the network-tests job, not in the offline default suite"]
     #[test]
     fn httpfs_static_fetch_jsonplaceholder() {
         let conn = duckdb::Connection::open_in_memory().unwrap();
