@@ -15,11 +15,18 @@ pub fn load_workflow_file(path: &std::path::Path) -> anyhow::Result<core::graph:
         .and_then(|s| s.to_str())
         .ok_or_else(|| anyhow::anyhow!("File must have .yaml or .json extension"))?;
     let content = std::fs::read_to_string(path)?;
-    if extension == "yaml" || extension == "yml" {
-        Ok(serde_yaml::from_str(&content)?)
+    let mut workflow: core::graph::Workflow = if extension == "yaml" || extension == "yml" {
+        serde_yaml::from_str(&content)?
     } else {
-        Ok(serde_json::from_str(&content)?)
-    }
+        serde_json::from_str(&content)?
+    };
+    // SQL template files (`core.template.sql` nodes) expand into real
+    // core.sql.duckdb nodes here — the single choke point every CLI entry
+    // goes through. Relative template paths resolve against the workflow
+    // file's directory.
+    let base_dir = path.parent().map(|p| p.to_path_buf());
+    nodes::sql_template::expand_templates(&mut workflow, base_dir.as_deref())?;
+    Ok(workflow)
 }
 
 // Python wheel bindings — only compiled with feature "python", keeping the

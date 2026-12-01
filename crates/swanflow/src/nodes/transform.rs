@@ -1,7 +1,8 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::DFSchemaRef;
+use datafusion::common::{DFSchema, DFSchemaRef};
+use datafusion::logical_expr::EmptyRelation;
 use datafusion::logical_expr::Extension;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::UserDefinedLogicalNodeCore;
@@ -101,14 +102,16 @@ impl NodeBehavior for ProjectNode {
                 "type": "object",
                 "properties": {
                     "exprs": { "type": "array", "items": { "type": "string" } }
-                },
-                "required": ["exprs"]
+                }
             }),
         }
     }
 
-    fn validate(&self, config: &JsonValue) -> Result<()> {
-        cfg::required_array(config, "exprs")?;
+    fn validate(&self, _config: &JsonValue) -> Result<()> {
+        // `exprs` is optional: when absent the node degrades to identity
+        // (SELECT *) rather than failing. This keeps degraded workflows
+        // (e.g. KNIME import of a column filter/rename whose config used a
+        // different key) runnable end-to-end.
         Ok(())
     }
 
@@ -124,13 +127,23 @@ impl NodeBehavior for ProjectNode {
         if inputs.is_empty() {
             anyhow::bail!("ProjectNode requires at least one input");
         }
-        let select_cols = cfg::required_string_array(config, "exprs")?;
         let ctx = SessionContext::new();
         let df = DataFrame::new(ctx.state(), inputs[0].clone());
         ctx.register_table("project_input", df.into_view())?;
-        // P2-1a: quote each column identifier to close name-based SQL injection.
-        let cols: Vec<String> = select_cols.iter().map(|c| quote_ident(c)).collect();
-        let sql = format!("SELECT {} FROM project_input", cols.join(", "));
+        // Optional projection. `exprs` present -> quote each identifier
+        // (P2-1a: close name-based SQL injection). Absent/empty -> identity
+        // (SELECT *) so a degraded/unknown config still passes data through.
+        let select_cols: Vec<String> = cfg::optional_string_array(config, "exprs")
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| !c.is_empty())
+            .map(|c| quote_ident(&c))
+            .collect();
+        let sql = if select_cols.is_empty() {
+            "SELECT * FROM project_input".to_string()
+        } else {
+            format!("SELECT {} FROM project_input", select_cols.join(", "))
+        };
         let projected = ctx.sql(&sql).await?;
         Ok(vec![projected.into_optimized_plan()?])
     }
@@ -668,30 +681,173 @@ impl NodeBehavior for VariableCreatorNode {
 
         // Build a SQL SELECT with literal values for each key/value pair.
         // NOTE: the compiler injects reserved metadata keys (e.g. impl_version)
-        // into the config object before it reaches the node — skip anything
-        // that is not a string-valued user variable instead of erroring.
-        // Caught by wf64 E2E (Variable 'impl_version' must be a string).
+        // into the config object before it reaches the node — skip them
+        // instead of erroring. Caught by wf64 E2E.
         const RESERVED: &[&str] = &["impl_version", "config_version"];
         let mut select_parts = Vec::new();
-        let mut user_vars = 0usize;
         for (key, value) in obj {
             if RESERVED.contains(&key.as_str()) {
                 continue;
             }
-            let val_str = value
-                .as_str()
-                .ok_or_else(|| anyhow!("Variable '{}' must be a string", key))?;
-            user_vars += 1;
+            // Accept any scalar value (KNIME variable values are typed
+            // str/int/long/double/bool): stringify numerics and booleans.
+            let val_str = match value {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
             // Escape single quotes in the value by doubling them
             let escaped = val_str.replace('\'', "''");
             select_parts.push(format!("'{}' as \"{}\"", escaped, key));
         }
-        if user_vars == 0 {
-            anyhow::bail!("VariableCreatorNode requires at least one string-valued variable");
+        // No usable user variables: degrade to an empty relation instead of
+        // failing (degraded workflows must stay runnable end-to-end).
+        if select_parts.is_empty() {
+            let empty_schema = Arc::new(DFSchema::empty());
+            return Ok(vec![LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: empty_schema,
+            })]);
         }
 
         let ctx = SessionContext::new();
         let sql = format!("SELECT {}", select_parts.join(", "));
+        let df = ctx.sql(&sql).await?;
+        Ok(vec![df.into_optimized_plan()?])
+    }
+}
+
+/// Materialize a literal table straight from its cell values.
+///
+/// The runtime counterpart of KNIME's *Table Creator* (and any "data
+/// literal" source node): no input ports, the entire table is defined in
+/// the node config. `propose_plan` renders a `SELECT <literal>, ... UNION
+/// ALL ...` chain, which both the DataFusion and DuckDB backends execute
+/// natively — no Arrow codegen, no SQL-fragment fragility, and a single
+/// code path for the whole type system (strings, numbers, booleans, NULL).
+///
+/// KNIME's Table Creator stores every cell as a string in `settings.xml`;
+/// the mapper (`swanflow-knime`) decides per-column types from the
+/// `ColumnClass.cell_class` metadata and hands typed JSON values here, so
+/// the node itself stays type-agnostic.
+pub struct LiteralTableNode;
+
+#[async_trait]
+impl NodeBehavior for LiteralTableNode {
+    fn spec(&self) -> NodeSpec {
+        NodeSpec {
+            type_id: "core.flow.literal_table".to_string(),
+            display_name: "Literal Table".to_string(),
+            description: "Source node: materialize a table from literal values in config (KNIME Table Creator)."
+                .to_string(),
+            input_ports: vec![],
+            output_ports: vec![PortSpec {
+                id: 0,
+                name: "output".into(),
+                description: "Literal table".into(),
+            }],
+            config_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "columns": {
+                        "type": "array",
+                        "description": "One entry per column: {name, values:[...]}",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "values": { "type": "array" }
+                            },
+                            "required": ["name"]
+                        }
+                    }
+                },
+                "required": ["columns"]
+            }),
+        }
+    }
+
+    fn validate(&self, config: &JsonValue) -> Result<()> {
+        let columns = config
+            .get("columns")
+            .and_then(|c| c.as_array())
+            .ok_or_else(|| anyhow!("LiteralTableNode requires a 'columns' array"))?;
+        if columns.is_empty() {
+            anyhow::bail!("LiteralTableNode requires at least one column");
+        }
+        for col in columns {
+            let name = col.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            if name.is_empty() {
+                anyhow::bail!("LiteralTableNode column must have a non-empty 'name'");
+            }
+        }
+        Ok(())
+    }
+
+    fn capability(&self) -> NodeCapability {
+        NodeCapability::ReadOnly
+    }
+
+    async fn propose_plan(
+        &self,
+        _inputs: Vec<LogicalPlan>,
+        config: &JsonValue,
+    ) -> Result<Vec<LogicalPlan>> {
+        let columns = config
+            .get("columns")
+            .and_then(|c| c.as_array())
+            .ok_or_else(|| anyhow!("LiteralTableNode requires a 'columns' array"))?;
+        // Every column must carry the same row count (KNIME tables are
+        // rectangular); pad shorter ones with NULL.
+        let rows = columns
+            .iter()
+            .map(|c| {
+                c.get("values")
+                    .and_then(|v| v.as_array())
+                    .map_or(0, |v| v.len())
+            })
+            .max()
+            .unwrap_or(0);
+
+        let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let lit = |v: &JsonValue| match v {
+            JsonValue::Null => "NULL".to_string(),
+            JsonValue::Bool(b) => b.to_string(),
+            JsonValue::Number(n) => n.to_string(),
+            JsonValue::String(s) => {
+                // Standard SQL string literal: only single quotes need
+                // doubling; backslashes are ordinary characters (both
+                // DataFusion and DuckDB default to standard_strings).
+                format!("'{}'", s.replace('\'', "''"))
+            }
+            _ => "NULL".to_string(),
+        };
+
+        // One SELECT per row; a 0-row table is a valid (empty) table.
+        let mut selects: Vec<String> = Vec::with_capacity(rows.max(1));
+        for r in 0..rows.max(1) {
+            let mut parts: Vec<String> = Vec::with_capacity(columns.len());
+            for col in columns {
+                let name = col
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .ok_or_else(|| anyhow!("LiteralTableNode column missing 'name'"))?;
+                let value = col
+                    .get("values")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.get(r))
+                    .cloned()
+                    .unwrap_or(JsonValue::Null);
+                parts.push(format!("{} AS {}", lit(&value), q(name)));
+            }
+            let mut sel = format!("SELECT {}", parts.join(", "));
+            if rows == 0 {
+                sel.push_str(" WHERE 1 = 0"); // empty-but-typed table
+            }
+            selects.push(sel);
+        }
+        let sql = selects.join(" UNION ALL ");
+
+        let ctx = SessionContext::new();
         let df = ctx.sql(&sql).await?;
         Ok(vec![df.into_optimized_plan()?])
     }

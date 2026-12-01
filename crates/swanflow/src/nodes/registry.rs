@@ -107,6 +107,7 @@ impl NodeRegistry {
         use crate::nodes::io::{CsvWriteNode, ParquetWriteNode};
         use crate::nodes::luajit::LuaJitNode;
         use crate::nodes::mcp::McpToolNode;
+        use crate::nodes::missing::UnknownNode;
 
         #[cfg(feature = "wasm")]
         use crate::nodes::plugin_transform::PluginTransformNode;
@@ -119,8 +120,8 @@ impl NodeRegistry {
         use crate::nodes::sql::SqlNode;
         use crate::nodes::transform::{
             AggregateNode, AiRouterNode, ConditionNode, FilterNode, ForEachNode, GraphMergerNode,
-            PivotNode, ProfilerNode, ProjectNode, SemanticCleanerNode, TableSchemaValidatorNode,
-            TableToVariableNode, VariableCreatorNode, WindowNode,
+            LiteralTableNode, PivotNode, ProfilerNode, ProjectNode, SemanticCleanerNode,
+            TableSchemaValidatorNode, TableToVariableNode, VariableCreatorNode, WindowNode,
         };
         #[cfg(feature = "wasm")]
         use crate::nodes::wasm::WasmNode;
@@ -130,6 +131,13 @@ impl NodeRegistry {
 
         // Auto-register duckdb-luajit-libs as canvas nodes ("self-evolution"):
         // every lib in the INDEX becomes a luajit.<lib> node the agent can add
+        // Unmapped KNIME factories import as this degraded pass-through (the
+        // KNIME mapper emits type_id `core.util.unknown`). Registered so the engine
+        // can resolve it: data flows through unchanged instead of hard-stopping.
+        self.register_node(Arc::new(UnknownNode {
+            original_factory: "<unmapped KNIME factory>".to_string(),
+        }));
+
         // directly. Missing INDEX is fine — just the generic shell node remains.
         if let Some(index_path) = crate::nodes::luajit::default_luajit_libs_index() {
             let libs = crate::nodes::luajit::luajit_libs_from_index(&index_path);
@@ -204,6 +212,7 @@ impl NodeRegistry {
         self.register_node(Arc::new(ProfilerNode));
         self.register_node(Arc::new(PivotNode));
         self.register_node(Arc::new(VariableCreatorNode));
+        self.register_node(Arc::new(LiteralTableNode));
         self.register_node(Arc::new(TableToVariableNode));
         self.register_node(Arc::new(GraphMergerNode));
         self.register_node(Arc::new(TableSchemaValidatorNode));

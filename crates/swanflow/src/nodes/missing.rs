@@ -166,6 +166,69 @@ impl UserDefinedLogicalNodeCore for MissingNodeLogical {
     }
 }
 
+/// Pass-through node for unmapped KNIME factories (type_id `core.util.unknown`).
+///
+/// Unlike [`MissingNode`] (which fails by design when execution reaches it),
+/// this node lets data flow through unchanged: `propose_plan` returns the
+/// input plan as-is, so the workflow keeps running and downstream nodes see
+/// the upstream schema. The import-time WARN with the original factory is the
+/// diagnostic; a degraded workflow must stay inspectable and runnable, not
+/// hard-stop on the first unmapped node (290 of 328 census workflows were
+/// blocked this way before this node existed).
+#[derive(Debug)]
+pub struct UnknownNode {
+    pub original_factory: String,
+}
+
+#[async_trait]
+impl NodeBehavior for UnknownNode {
+    fn spec(&self) -> NodeSpec {
+        NodeSpec {
+            type_id: "core.util.unknown".to_string(),
+            display_name: "Unmapped Node (pass-through)".to_string(),
+            description: "Unmapped KNIME node type; data flows through unchanged.".to_string(),
+            input_ports: vec![PortSpec {
+                id: 0,
+                name: "input".to_string(),
+                description: "Upstream data (optional)".to_string(),
+            }],
+            output_ports: vec![PortSpec {
+                id: 0,
+                name: "output".to_string(),
+                description: "Unchanged upstream data".to_string(),
+            }],
+            config_schema: serde_json::json!({
+                "type": "object",
+                "additionalProperties": true
+            }),
+        }
+    }
+
+    fn validate(&self, _config: &JsonValue) -> Result<()> {
+        Ok(())
+    }
+
+    fn capability(&self) -> NodeCapability {
+        NodeCapability::ReadOnly
+    }
+
+    async fn propose_plan(
+        &self,
+        inputs: Vec<LogicalPlan>,
+        _config: &JsonValue,
+    ) -> Result<Vec<LogicalPlan>> {
+        // Identity: forward whatever the upstream produced. No input (source
+        // position) yields an empty relation with an empty schema.
+        match inputs.into_iter().next() {
+            Some(plan) => Ok(vec![plan]),
+            None => Ok(vec![LogicalPlan::EmptyRelation(datafusion::logical_expr::EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(DFSchema::empty()),
+            })]),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct MissingNodeExec {
     schema: datafusion::arrow::datatypes::SchemaRef,

@@ -1633,7 +1633,13 @@ mod duckdb_write_sink_tests {
             .unwrap()
             .join(format!("./{}", db.file_name().unwrap().to_str().unwrap()));
         let link = tmp.join(format!("swan_duckdb_alias_{}.lnk", uuid::Uuid::new_v4()));
+        // Unix: a symlink alias. Windows: a hard link (the only same-file
+        // alias mechanism available there) — the test exercises alias
+        // resolution, not the specific link kind.
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&db, &link).expect("symlink");
+        #[cfg(not(unix))]
+        std::fs::hard_link(&db, &link).expect("hard link");
         let mode = WriteMode::Append {
             partition_by: vec![],
         };
