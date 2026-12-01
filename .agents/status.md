@@ -11,7 +11,7 @@
 > 上游模式来源：pithings/unkernel 的 `.agents/status.md`（438 行、每条带数字与代价）。
 > 本文件是同一模式的落地，第一版按现有仓内可查事实填写，`UNMEASURED` 是诚实标记不是缺口。
 
-最后更新：2026-11-25
+最后更新：2026-12-01
 
 ---
 
@@ -53,6 +53,23 @@
 写"UNMEASURED"不是偷懒。上一版口头流传过"290 基线"这类数字（见 findings-log FL-1），
 它是某次运行的快照，没有命令和日期，现在没人能重跑出同一个数。**没有测量命令的
 数字，下一个 agent 拿到就等于拿到谣言。**
+
+---
+
+### 1.3 MCP 执行面的门与边界（2026-12-01 实施后）
+
+`SWANFLOW_MCP_APPROVAL` 默认 `required`：`run_workflow` 与**存量注册 workflow 工具**
+都必须走 `request_run → swanflow mcp approve → launch_approved_run`；pin 的是模板展开后
+的规范文本（`canonical_workflow_text`），`execute_sql` 只放行单条解析出的 `SELECT`。
+复现命令：`cargo test -p swanflow --lib -- --test-threads=1`（approval 组）。
+
+边界（刻意不覆盖，写清楚防误读）：
+- 门挡协议远端，不挡本机 actor——能跑 shell 的人本来就能 `swanflow run`、改 store、
+  甚至自己执行 `swanflow mcp approve`。文件审批的固有上限。
+- "一次执行" = 进程内一次、跨崩溃至少一次（执行成功与落盘之间崩溃会留下可重跑的
+  `Approved`）。
+- `Approved` 无 TTL（人已决策，长期 armed）。
+- `unregister_workflow` 无门可删任意注册项（DoS 面，存量，未处理）。
 
 ---
 

@@ -2,7 +2,7 @@
 
 > 状态：**待接受**（本提案只出设计 + 可行性 PoC，零生产代码；接受后再立项实施）
 > 蓝本：Duckpad `docs/LINEAGE.md`（执行时捕获、解释时重算、永不重读外部源；`complete:false` 是代码路径不是文案）
-> PoC：`~/research/duckpad-transplant-swanflow-20261201/poc/witness_poc.py`（duckdb 实测全绿）
+> PoC：`poc/witness_poc.py`（仓内自带，`python3 poc/witness_poc.py`，duckdb 实测全绿）
 
 ## Why
 

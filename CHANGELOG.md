@@ -8,6 +8,23 @@ SemVer. One entry per change, committed in the same PR as the change.
 ## [Unreleased]
 
 ### Added
+- `core.template.sql` — SQL files declare their own contract via a directive
+  header (`@label` / `@input` / `@param` / `@output` / `@test`) and expand at
+  load time into `core.sql.duckdb` nodes. Parameters are inlined with typed
+  rendering (identifiers validated, strings quoted/escaped) and never written
+  to the workflow-wide context, so two nodes may share one template with
+  different values. Each `@test` becomes a pass-through guard node: clean rows
+  flow through untouched, failing rows raise `error()` and abort the run.
+- MCP approval gate (`request_run` → `swanflow mcp approve <id>` →
+  `launch_approved_run`). The default mode refuses direct `run_workflow`
+  execution and refuses previously registered workflow tools; pinning covers
+  the template-expanded canonical text so a `.sql` edit between approval and
+  launch cannot change what executes. `SWANFLOW_MCP_APPROVAL=off` restores the
+  old scripted behaviour. Approvals are single-execution with idempotent
+  replay; `Executing` is only folded back when its recorded PID is dead.
+- `execute_sql` now gates on parsed statement type (single `Query` only)
+  instead of a keyword denylist — `COPY ... TO '<file>'` and comment-prefixed
+  DDL no longer pass.
 - `AGENTS.md` — engineering constitution for AI agents and human
   contributors (architecture rules distilled from ADR-001/002/004/005/006/008,
   commands, OpenSpec workflow, testing and git discipline).
